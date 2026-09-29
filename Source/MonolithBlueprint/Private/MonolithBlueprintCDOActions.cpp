@@ -41,6 +41,7 @@ void FMonolithBlueprintCDOActions::RegisterActions(FMonolithToolRegistry& Regist
 			.RequiredAssetPath(TEXT("asset_path"), TEXT("Asset path (e.g. /Game/Blueprints/BP_MyActor or /Game/Data/DA_MyData)"))
 			.Optional(TEXT("category_filter"), TEXT("string"), TEXT("Only include properties whose category contains this string"))
 			.Optional(TEXT("include_parent_defaults"), TEXT("boolean"), TEXT("If true, include properties inherited from native parent class (default: true)"))
+.Optional(TEXT("include_transient"), TEXT("boolean"), TEXT("Include transient reflected fields for explicit full-state audits (default: false). Read-only; no change to write policy."))
 			.Optional(TEXT("owner_class_filter"), TEXT("string"), TEXT("Only include properties whose owner_class name contains this string (case-insensitive). Lets you skip everything inherited from AActor/APawn/ACharacter when only project-level props matter."))
 			.Optional(TEXT("name_pattern"), TEXT("string"), TEXT("Only include properties whose name contains this substring (case-insensitive)"))
 			.Optional(TEXT("exclude_categories"), TEXT("array"), TEXT("List of category names to skip entirely (case-insensitive exact match — e.g. [\"Replication\", \"Cooking\", \"HLOD\", \"Lighting\"])"))
@@ -246,7 +247,9 @@ FMonolithActionResult FMonolithBlueprintCDOActions::HandleGetCDOProperties(const
 
 		if (!CategoryFilter.IsEmpty() && !Category.Contains(CategoryFilter)) continue;
 
-		if (Prop->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient)) continue;
+		bool bIncludeTransient = false;
+        Params->TryGetBoolField(TEXT("include_transient"), bIncludeTransient);
+        if (!bIncludeTransient && Prop->HasAnyPropertyFlags(CPF_Transient | CPF_DuplicateTransient)) continue;
 
 		const void* ValuePtr = Prop->ContainerPtrToValuePtr<void>(TargetObject);
 

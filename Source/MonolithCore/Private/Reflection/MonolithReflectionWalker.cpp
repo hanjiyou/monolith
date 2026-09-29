@@ -672,7 +672,12 @@ void FMonolithReflectionWalker::WriteScalar(FProperty* Prop, void* ValuePtr, con
 	FString ValStr;
 	if (JsonVal->Type == EJson::Number)
 	{
-		ValStr = FString::SanitizeFloat(JsonVal->AsNumber());
+		// Preserve JSON double precision for floating-point properties. SanitizeFloat
+        // rounds small cooked constants to six decimals (including to zero).
+        const FNumericProperty* Numeric = CastField<FNumericProperty>(Prop);
+        ValStr = Numeric && Numeric->IsFloatingPoint()
+            ? FString::Printf(TEXT("%.17g"), JsonVal->AsNumber())
+            : FString::SanitizeFloat(JsonVal->AsNumber());
 	}
 	else if (JsonVal->Type == EJson::Boolean)
 	{

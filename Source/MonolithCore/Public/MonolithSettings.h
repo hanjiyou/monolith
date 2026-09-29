@@ -209,7 +209,7 @@ public:
 	bool bEnableConfig = true;
 
 	UPROPERTY(config, EditAnywhere, Category="Modules")
-	bool bEnableIndex = true;
+	bool bEnableIndex = false;
 
 	UPROPERTY(config, EditAnywhere, Category="Modules")
 	bool bEnableSource = true;

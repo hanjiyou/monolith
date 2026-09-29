@@ -269,6 +269,7 @@ FMonolithActionResult FMonolithBlueprintActions::HandleListGraphs(const TSharedP
 			Listed.Add(G); // GetAllGraphs can surface a graph more than once
 			TSharedPtr<FJsonObject> GObj = MakeShared<FJsonObject>();
 			GObj->SetStringField(TEXT("name"), G->GetName());
+			MonolithBlueprintInternal::AddGraphIdentity(G, GObj);
 			GObj->SetStringField(TEXT("type"), TEXT("subgraph"));
 			GObj->SetNumberField(TEXT("node_count"), G->Nodes.Num());
 			// Walk the full outer chain: a composite's BoundGraph is outered to
@@ -503,6 +504,17 @@ FMonolithActionResult FMonolithBlueprintActions::HandleGetVariables(const TShare
 			(Var.PropertyFlags & CPF_Net) != 0);
 		VObj->SetBoolField(TEXT("transient"),
 			(Var.PropertyFlags & CPF_Transient) != 0);
+		VObj->SetStringField(TEXT("description"),
+			Var.HasMetaData(TEXT("tooltip")) ? Var.GetMetaData(TEXT("tooltip")) : FString());
+		VObj->SetBoolField(TEXT("private"), Var.HasMetaData(TEXT("Private")));
+		VObj->SetBoolField(TEXT("compiler_generated"),
+			Var.HasMetaData(TEXT("BlueprintCompilerGeneratedDefaults")));
+		TSharedPtr<FJsonObject> Metadata = MakeShared<FJsonObject>();
+		for (const FBPVariableMetaDataEntry& Entry : Var.MetaDataArray)
+		{
+			Metadata->SetStringField(Entry.DataKey.ToString(), Entry.DataValue);
+		}
+		VObj->SetObjectField(TEXT("metadata"), Metadata);
 
 		VarsArr.Add(MakeShared<FJsonValueObject>(VObj));
 	}

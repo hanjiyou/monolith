@@ -163,6 +163,14 @@ void UMonolithIndexSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 		return;
 	}
 
+	// Keep direct asset actions available without creating the project asset database.
+	if (!GetDefault<UMonolithSettings>()->bEnableIndex)
+	{
+		UE_LOG(LogMonolithIndex, Log,
+			TEXT("UMonolithIndexSubsystem::Initialize Project index and ProjectIndex.db disabled via bEnableIndex=false"));
+		return;
+	}
+
 	Database = MakeUnique<FMonolithIndexDatabase>();
 	FString DbPath = GetDatabasePath();
 
@@ -173,14 +181,6 @@ void UMonolithIndexSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	}
 
 	RegisterDefaultIndexers();
-
-	// bEnableIndex gates only the indexing RUN, not action registration — query
-	// actions stay registered so project_query keeps answering from an existing DB.
-	if (!GetDefault<UMonolithSettings>()->bEnableIndex)
-	{
-		UE_LOG(LogMonolithIndex, Log, TEXT("MonolithIndex: indexing disabled via bEnableIndex=false; skipping index run"));
-		return;
-	}
 
 	IAssetRegistry& AR = FModuleManager::LoadModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
 

@@ -2471,7 +2471,7 @@ FMonolithActionResult FMonolithAnimationActions::HandleGetNodes(const TSharedPtr
 	for (UEdGraph* Graph : ABP->FunctionGraphs)
 	{
 		if (!Graph) continue;
-		if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter) continue;
+		if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter && Graph->GetPathName() != GraphFilter) continue;
 		for (UEdGraphNode* Node : Graph->Nodes)
 		{
 			UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node);
@@ -2519,7 +2519,7 @@ FMonolithActionResult FMonolithAnimationActions::HandleGetNodes(const TSharedPtr
 		for (UEdGraph* Graph : AllGraphs)
 		{
 			if (!Graph) continue;
-			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter) continue;
+			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter && Graph->GetPathName() != GraphFilter) continue;
 			for (UEdGraphNode* Node : Graph->Nodes)
 			{
 				if (!Node) continue;
@@ -11547,7 +11547,7 @@ namespace MonolithAnimNodeBindingHelpers
 		for (UEdGraph* Graph : AllGraphs)
 		{
 			if (!Graph) continue;
-			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter) continue;
+			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter && Graph->GetPathName() != GraphFilter) continue;
 			for (UEdGraphNode* Node : Graph->Nodes)
 			{
 				UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node);
@@ -11639,7 +11639,7 @@ FMonolithActionResult FMonolithAnimationActions::HandleGetAnimNodeFunctionBindin
 		for (UEdGraph* Graph : AllGraphs)
 		{
 			if (!Graph) continue;
-			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter) continue;
+			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter && Graph->GetPathName() != GraphFilter) continue;
 			for (UEdGraphNode* Node : Graph->Nodes)
 			{
 				UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node);
@@ -11868,7 +11868,7 @@ FMonolithActionResult FMonolithAnimationActions::HandleGetAnimNodePinBindings(co
 		for (UEdGraph* Graph : AllGraphs)
 		{
 			if (!Graph) continue;
-			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter) continue;
+			if (!GraphFilter.IsEmpty() && Graph->GetName() != GraphFilter && Graph->GetPathName() != GraphFilter) continue;
 			for (UEdGraphNode* Node : Graph->Nodes)
 			{
 				UAnimGraphNode_Base* AnimNode = Cast<UAnimGraphNode_Base>(Node);

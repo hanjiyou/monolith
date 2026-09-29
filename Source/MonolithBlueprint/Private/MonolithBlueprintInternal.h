@@ -89,6 +89,25 @@ namespace MonolithBlueprintInternal
 		return TryLoadLevelBlueprint(OutAssetPath);
 	}
 
+	// Compiler restrictions must be identified by graph class, never a display name.
+	inline bool IsBlendSpaceSampleGraph(const UEdGraph* Graph)
+	{
+		for (const UClass* Class = Graph ? Graph->GetClass() : nullptr; Class; Class = Class->GetSuperClass())
+		{
+			if (Class->GetPathName() == TEXT("/Script/AnimGraph.AnimationBlendSpaceSampleGraph")) return true;
+		}
+		return false;
+	}
+
+	inline void AddGraphIdentity(const UEdGraph* Graph, const TSharedPtr<FJsonObject>& Json)
+	{
+		Json->SetStringField(TEXT("graph_path"), Graph->GetPathName());
+		Json->SetStringField(TEXT("graph_class"), Graph->GetClass()->GetPathName());
+		Json->SetStringField(TEXT("schema_class"), Graph->GetSchema() ? Graph->GetSchema()->GetClass()->GetPathName() : FString());
+		Json->SetStringField(TEXT("property_access_policy"), IsBlendSpaceSampleGraph(Graph)
+			? TEXT("blocked_blendspace_sample_compiler") : TEXT("requires_path_and_compile_validation"));
+	}
+
 	inline void AddGraphArray(
 		TArray<TSharedPtr<FJsonValue>>& OutArr,
 		const TArray<TObjectPtr<UEdGraph>>& Graphs,
@@ -100,6 +119,7 @@ namespace MonolithBlueprintInternal
 			if (!Graph) continue;
 			TSharedPtr<FJsonObject> GObj = MakeShared<FJsonObject>();
 			GObj->SetStringField(TEXT("name"), Graph->GetName());
+			AddGraphIdentity(Graph, GObj);
 			GObj->SetStringField(TEXT("type"), Type);
 			GObj->SetNumberField(TEXT("node_count"), Graph->Nodes.Num());
 			// Disambiguate interface-implementation graphs by their interface (Gap 7).
@@ -118,36 +138,20 @@ namespace MonolithBlueprintInternal
 			return BP->UbergraphPages[0];
 		}
 
-		auto SearchArray = [&](const TArray<TObjectPtr<UEdGraph>>& Arr) -> UEdGraph*
-		{
-			for (const auto& G : Arr)
-			{
-				if (G && G->GetName() == GraphName) return G;
-			}
-			return nullptr;
-		};
-
-		if (UEdGraph* G = SearchArray(BP->UbergraphPages)) return G;
-		if (UEdGraph* G = SearchArray(BP->FunctionGraphs)) return G;
-		if (UEdGraph* G = SearchArray(BP->MacroGraphs)) return G;
-		if (UEdGraph* G = SearchArray(BP->DelegateSignatureGraphs)) return G;
-
-		// Interface-implementation function graphs live on a separate array (Gap 7).
-		for (const FBPInterfaceDescription& Iface : BP->ImplementedInterfaces)
-		{
-			if (UEdGraph* G = SearchArray(Iface.Graphs)) return G;
-		}
-
-		// Nested graphs (collapsed-graph composites, macro-instance internals) are
-		// not in any top-level array — resolve them via the recursive enumeration
-		// so get_graph_data can read inside a composite by name.
 		TArray<UEdGraph*> AllGraphs;
 		BP->GetAllGraphs(AllGraphs);
+		UEdGraph* Match = nullptr;
 		for (UEdGraph* G : AllGraphs)
 		{
-			if (G && G->GetName() == GraphName) return G;
+			if (!G) continue;
+			if (G->GetPathName() == GraphName) return G;
+			if (G->GetName() == GraphName)
+			{
+				if (Match && Match != G) return nullptr; // ambiguous names fail closed
+				Match = G;
+			}
 		}
-		return nullptr;
+		return Match;
 	}
 
 	// Classify a graph against the Blueprint's top-level arrays. Nested graphs
@@ -675,7 +679,9 @@ namespace MonolithBlueprintInternal
 	}
 
 	// Find a pin on a node by name and optional direction.
-	// Tries exact match first, then case-insensitive fallback.
+	// Tries exact match first, then case-insensitive fallback. Also accepts the
+	// stable reflected array form Property[index] and maps it to UE's expanded
+	// AnimGraph pin name Property_index (for example Weight[3] -> Weight_3).
 	// If OutAvailablePins is provided, it is populated with available pin names on failure.
 	inline UEdGraphPin* FindPinOnNode(UEdGraphNode* Node, const FString& PinName, EEdGraphPinDirection Direction = EGPD_MAX, FString* OutAvailablePins = nullptr)
 	{
@@ -699,6 +705,29 @@ namespace MonolithBlueprintInternal
 			{
 				if (Direction == EGPD_MAX || Pin->Direction == Direction)
 					return Pin;
+			}
+		}
+
+		// Pass 3: reflected array-element syntax -> expanded K2 pin syntax.
+		// Require a numeric, non-negative index and a non-empty base name so a
+		// malformed runtime target fails explicitly instead of fuzzy-matching.
+		int32 OpenBracket = INDEX_NONE;
+		if (PinName.EndsWith(TEXT("]")) && PinName.FindLastChar(TEXT('['), OpenBracket) && OpenBracket > 0)
+		{
+			const FString BaseName = PinName.Left(OpenBracket);
+			const FString IndexText = PinName.Mid(OpenBracket + 1, PinName.Len() - OpenBracket - 2);
+			int32 Index = INDEX_NONE;
+			if (LexTryParseString(Index, *IndexText) && Index >= 0)
+			{
+				const FString ExpandedName = FString::Printf(TEXT("%s_%d"), *BaseName, Index);
+				for (UEdGraphPin* Pin : Node->Pins)
+				{
+					if (Pin && Pin->PinName.ToString().Equals(ExpandedName, ESearchCase::IgnoreCase) &&
+						(Direction == EGPD_MAX || Pin->Direction == Direction))
+					{
+						return Pin;
+					}
+				}
 			}
 		}
 

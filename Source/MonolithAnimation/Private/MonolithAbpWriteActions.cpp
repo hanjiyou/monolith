@@ -780,8 +780,16 @@ UAnimStateNode* FindStateByName(UAnimationStateMachineGraph* SMGraph, const FStr
  * - If graph_name is "AnimGraph", returns the top-level AnimGraph.
  * - Otherwise treats graph_name as a state machine name and looks for state_name within it.
  */
+bool ResolveScopeGraphStrict(UAnimBlueprint* ABP, const FString& GraphName, const FString& StateName, UEdGraph*& OutGraph, FString& OutError);
 UEdGraph* ResolveTargetGraph(UAnimBlueprint* ABP, const FString& GraphName, const FString& StateName, FString& OutError)
 {
+    // An object path from list_graphs is authoritative, including nested graphs.
+    // Never fall back to leaf-name matching for an explicit absolute graph path.
+    if (GraphName.StartsWith(TEXT("/")))
+    {
+        UEdGraph* Exact = nullptr;
+        return ResolveScopeGraphStrict(ABP, GraphName, StateName, Exact, OutError) ? Exact : nullptr;
+    }
 	// If state_name is specified, find the state and return its inner graph
 	if (!StateName.IsEmpty())
 	{
@@ -832,7 +840,7 @@ UEdGraph* ResolveTargetGraph(UAnimBlueprint* ABP, const FString& GraphName, cons
 	// Treat graph_name as a named function graph
 	for (UEdGraph* Graph : ABP->FunctionGraphs)
 	{
-		if (Graph && Graph->GetName() == GraphName)
+		if (Graph && (Graph->GetName() == GraphName || Graph->GetPathName() == GraphName))
 		{
 			return Graph;
 		}
@@ -970,8 +978,8 @@ bool ResolveScopeGraphStrict(UAnimBlueprint* ABP, const FString& GraphName, cons
 				// graph_name, when supplied alongside state_name, narrows the match: it may
 				// name either the owning state machine graph or the state's inner graph.
 				if (!GraphName.IsEmpty()
-					&& Graph->GetName() != GraphName
-					&& Inner->GetName() != GraphName)
+					&& Graph->GetName() != GraphName && Graph->GetPathName() != GraphName
+					&& Inner->GetName() != GraphName && Inner->GetPathName() != GraphName)
 				{
 					continue;
 				}
@@ -997,7 +1005,7 @@ bool ResolveScopeGraphStrict(UAnimBlueprint* ABP, const FString& GraphName, cons
 	{
 		for (UEdGraph* Graph : AllGraphs)
 		{
-			if (Graph && Graph->GetName() == GraphName)
+			if (Graph && (Graph->GetName() == GraphName || Graph->GetPathName() == GraphName))
 			{
 				Candidates.AddUnique(Graph);
 			}

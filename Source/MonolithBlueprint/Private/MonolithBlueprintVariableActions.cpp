@@ -6,6 +6,8 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "EdGraphSchema_K2.h"
 #include "Net/UnrealNetwork.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
 
 // ============================================================
 //  Registration
@@ -22,6 +24,10 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 			.Required(TEXT("type"),               TEXT("string"),  TEXT("Pin type string (e.g. bool, int, float, string, struct:Vector, object:Actor, array:float)"))
 			.Optional(TEXT("default_value"),      TEXT("string"),  TEXT("Default value as string"))
 			.Optional(TEXT("category"),           TEXT("string"),  TEXT("Category for organization in the Blueprint editor"))
+			.Optional(TEXT("description"),        TEXT("string"),  TEXT("Variable tooltip/description metadata"))
+			.Optional(TEXT("private"),            TEXT("boolean"), TEXT("Mark the variable private to this Blueprint"), TEXT("false"))
+			.Optional(TEXT("compiler_generated"), TEXT("boolean"), TEXT("Mark defaults as compiler/generated data"), TEXT("false"))
+			.Optional(TEXT("metadata"),           TEXT("object"),  TEXT("Additional string metadata key/value pairs"))
 			.Optional(TEXT("instance_editable"),  TEXT("boolean"), TEXT("Whether the variable is editable on instances (default: true)"),  TEXT("true"))
 			.Optional(TEXT("blueprint_read_only"),TEXT("boolean"), TEXT("Whether the variable is read-only in Blueprints (default: false)"), TEXT("false"))
 			.Optional(TEXT("expose_on_spawn"),    TEXT("boolean"), TEXT("Expose as a spawn parameter (default: false)"), TEXT("false"))
@@ -63,6 +69,10 @@ void FMonolithBlueprintVariableActions::RegisterActions(FMonolithToolRegistry& R
 			.Required(TEXT("name"),               TEXT("string"),  TEXT("Variable name"))
 			.Optional(TEXT("default_value"),      TEXT("string"),  TEXT("New default value as string"))
 			.Optional(TEXT("category"),           TEXT("string"),  TEXT("New category"))
+			.Optional(TEXT("description"),        TEXT("string"),  TEXT("New variable tooltip/description metadata"))
+			.Optional(TEXT("private"),            TEXT("boolean"), TEXT("Whether the variable is private to this Blueprint"))
+			.Optional(TEXT("compiler_generated"), TEXT("boolean"), TEXT("Whether defaults are compiler/generated data"))
+			.Optional(TEXT("metadata"),           TEXT("object"),  TEXT("Additional string metadata key/value pairs"))
 			.Optional(TEXT("instance_editable"),  TEXT("boolean"), TEXT("Whether editable on instances"))
 			.Optional(TEXT("blueprint_read_only"),TEXT("boolean"), TEXT("Whether read-only in Blueprints"))
 			.Optional(TEXT("expose_on_spawn"),    TEXT("boolean"), TEXT("Expose as spawn parameter"))
@@ -199,6 +209,68 @@ namespace
 		}
 		return false;
 	}
+
+	void SetBooleanVariableMetadata(UBlueprint* BP, const FName& VarName,
+		const FName& Key, bool bEnabled)
+	{
+		if (bEnabled)
+		{
+			FBlueprintEditorUtils::SetBlueprintVariableMetaData(BP, VarName, nullptr, Key, TEXT("true"));
+		}
+		else
+		{
+			FBlueprintEditorUtils::RemoveBlueprintVariableMetaData(BP, VarName, nullptr, Key);
+		}
+	}
+
+	void ApplyVariableMetadata(UBlueprint* BP, const FName& VarName,
+		const TSharedPtr<FJsonObject>& Params)
+	{
+		if (Params->HasField(TEXT("description")))
+		{
+			const FString Description = Params->GetStringField(TEXT("description"));
+			if (Description.IsEmpty())
+			{
+				FBlueprintEditorUtils::RemoveBlueprintVariableMetaData(BP, VarName, nullptr, TEXT("tooltip"));
+			}
+			else
+			{
+				FBlueprintEditorUtils::SetBlueprintVariableMetaData(BP, VarName, nullptr, TEXT("tooltip"), Description);
+			}
+		}
+
+		bool bPrivate = false;
+		if (Params->TryGetBoolField(TEXT("private"), bPrivate))
+		{
+			SetBooleanVariableMetadata(BP, VarName, TEXT("Private"), bPrivate);
+		}
+		bool bCompilerGenerated = false;
+		if (Params->TryGetBoolField(TEXT("compiler_generated"), bCompilerGenerated))
+		{
+			SetBooleanVariableMetadata(BP, VarName, TEXT("BlueprintCompilerGeneratedDefaults"), bCompilerGenerated);
+		}
+
+		const TSharedPtr<FJsonObject>* Metadata = nullptr;
+		if (Params->TryGetObjectField(TEXT("metadata"), Metadata) && Metadata && Metadata->IsValid())
+		{
+			for (const TPair<FString, TSharedPtr<FJsonValue>>& Entry : (*Metadata)->Values)
+			{
+				if (Entry.Key.IsEmpty() || !Entry.Value.IsValid()) continue;
+				FString Value;
+				if (Entry.Value->Type == EJson::String)
+				{
+					Value = Entry.Value->AsString();
+				}
+				else
+				{
+					TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Value);
+					FJsonSerializer::Serialize(Entry.Value.ToSharedRef(), TEXT(""), Writer);
+				}
+				FBlueprintEditorUtils::SetBlueprintVariableMetaData(
+					BP, VarName, nullptr, FName(*Entry.Key), Value);
+			}
+		}
+	}
 } // anonymous namespace
 
 // ============================================================
@@ -327,6 +399,7 @@ FMonolithActionResult FMonolithBlueprintVariableActions::HandleAddVariable(const
 	// Remaining flags via direct FBPVariableDescription modification
 	// (expose_on_spawn, replicated, transient — no dedicated BlueprintEditorUtils functions)
 	ApplyVariableFlags(BP, VarName, Params, TEXT(""), false);
+	ApplyVariableMetadata(BP, VarName, Params);
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 
@@ -552,6 +625,7 @@ FMonolithActionResult FMonolithBlueprintVariableActions::HandleSetVariableDefaul
 	FString DefaultValue = Params->GetStringField(TEXT("default_value"));
 	bool bHasDefaultValue = !DefaultValue.IsEmpty();
 	ApplyVariableFlags(BP, VarName, Params, DefaultValue, bHasDefaultValue);
+	ApplyVariableMetadata(BP, VarName, Params);
 
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
 

@@ -27,6 +27,7 @@
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "AdvancedPreviewScene.h"
+#include "Reflection/MonolithReflectionWalker.h"
 #include "NiagaraComponent.h"
 #include "NiagaraSystem.h"
 #include "NiagaraWorldManager.h"
@@ -754,6 +755,11 @@ void FMonolithEditorActions::RegisterActions(FMonolithLogCapture* LogCapture)
 			.Optional(TEXT("resolution"), TEXT("array"), TEXT("[width, height]. Default [512,512]."), TEXT("[512,512]"))
 			.OptionalDiskPath(TEXT("output_dir"), TEXT("Directory for frame PNGs. Disk-relative, absolute, OR a virtual /Game/... path (resolved to <project>/Content/...). Default Saved/Screenshots/Monolith/AnimFrames/<timestamp>_<asset>/. The resolved absolute dir is echoed as resolved_output_dir."))
 			.Optional(TEXT("filename_prefix"), TEXT("string"), TEXT("Frame filename prefix. Default 'frame'."), TEXT("frame"))
+			.OptionalAssetPath(TEXT("material_override"), TEXT("Preview component material override for all slots; never changes the mesh asset."))
+			.Optional(TEXT("unlit"), TEXT("bool"), TEXT("Disable preview lighting for inspecting geometry with missing source materials. Default false."))
+			.Optional(TEXT("anim_instance_properties"), TEXT("object"), TEXT("Strict reflected initial values on the transient AnimBlueprint instance only; never its CDO."))
+			.Optional(TEXT("inspect_bones"), TEXT("array"), TEXT("Exact bone names whose component-space transforms are returned for every evaluated frame."))
+			.Optional(TEXT("follow_bone"), TEXT("string"), TEXT("Offset camera.location by this exact bone world position each frame; preserves actual animation root motion and reports the camera position."))
 			.Build());
 
 	Registry.RegisterAction(TEXT("editor"), TEXT("import_texture"),
@@ -3288,9 +3294,41 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 		MakeShareable(new FAdvancedPreviewScene(FPreviewScene::ConstructionValues()));
 	PreviewScene->SetFloorVisibility(false);
 
-	UDebugSkelMeshComponent* SkelComp = NewObject<UDebugSkelMeshComponent>(
+	USkeletalMeshComponent* SkelComp = NewObject<USkeletalMeshComponent>(
 		GetTransientPackage(), NAME_None, RF_Transient);
 	SkelComp->SetSkeletalMesh(PreviewMesh);
+	SkelComp->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+	SkelComp->bEnableUpdateRateOptimizations = false;
+	SkelComp->SetComponentTickEnabled(false);
+	FString MaterialPath;
+	if (Params->TryGetStringField(TEXT("material_override"), MaterialPath) && !MaterialPath.IsEmpty())
+	{
+		UMaterialInterface* Material = LoadObject<UMaterialInterface>(nullptr, *MaterialPath);
+		if (!Material) { return FMonolithActionResult::Error(TEXT("Preview material_override could not be loaded")); }
+		// Auto usage-flag compilation must never dirty the source material.
+		UMaterialInterface* PreviewMaterial = DuplicateObject<UMaterialInterface>(Material, GetTransientPackage());
+		PreviewMaterial->ClearFlags(RF_Public | RF_Standalone);
+		PreviewMaterial->SetFlags(RF_Transient);
+		for (int32 Slot = 0; Slot < SkelComp->GetNumMaterials(); ++Slot) { SkelComp->SetMaterial(Slot, PreviewMaterial); }
+	}
+	bool bUnlit = false;
+	Params->TryGetBoolField(TEXT("unlit"), bUnlit);
+	FString FollowBone;
+	Params->TryGetStringField(TEXT("follow_bone"), FollowBone);
+	if (!FollowBone.IsEmpty() && PreviewMesh->GetRefSkeleton().FindBoneIndex(FName(*FollowBone)) == INDEX_NONE)
+	{ return FMonolithActionResult::Error(TEXT("Unknown follow_bone")); }
+	TArray<FName> InspectBones;
+	const TArray<TSharedPtr<FJsonValue>>* BoneNames = nullptr;
+	if (Params->TryGetArrayField(TEXT("inspect_bones"), BoneNames))
+	{
+		for (const auto& Name : *BoneNames)
+		{
+			FName Bone(*Name->AsString());
+			if (PreviewMesh->GetRefSkeleton().FindBoneIndex(Bone) == INDEX_NONE)
+			{ return FMonolithActionResult::Error(FString::Printf(TEXT("Unknown preview bone: %s"), *Bone.ToString())); }
+			InspectBones.Add(Bone);
+		}
+	}
 
 	// Configure the animation source per asset kind.
 	if (AnimBP)
@@ -3320,6 +3358,24 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 
 	PreviewScene->AddComponent(SkelComp, SkelComp->GetRelativeTransform());
 	UWorld* World = PreviewScene->GetWorld();
+	// SetAnimation needs the SingleNode instance created by component registration.
+	if (!AnimBP) { SkelComp->SetAnimation(AnimAsset); }
+	if (GShaderCompilingManager) { GShaderCompilingManager->FinishAllCompilation(); }
+	FlushRenderingCommands();
+	SkelComp->SetComponentTickEnabled(false);
+	const TSharedPtr<FJsonObject>* InstanceProperties = nullptr;
+	if (Params->TryGetObjectField(TEXT("anim_instance_properties"), InstanceProperties))
+	{
+		UAnimInstance* Instance = SkelComp->GetAnimInstance();
+		if (!AnimBP || !Instance) { return FMonolithActionResult::Error(TEXT("anim_instance_properties requires a compiled AnimBlueprint instance")); }
+		FBulkFillSpec Spec;
+		Spec.bStrict = true;
+		const FDryRunReport Preflight = FMonolithReflectionWalker::InspectTree(*InstanceProperties, Instance->GetClass(), Instance, Spec);
+		if (Preflight.Errors) { return FMonolithActionResult::Error(TEXT("Invalid preview AnimInstance property name/type/value")); }
+		const FDryRunReport Applied = FMonolithReflectionWalker::WriteTree(*InstanceProperties, Instance->GetClass(), Instance, Instance, Spec);
+		if (Applied.Errors) { return FMonolithActionResult::Error(TEXT("Failed to set preview AnimInstance properties")); }
+	}
+	if (UAnimInstance* Instance = SkelComp->GetAnimInstance()) { Instance->bUseMultiThreadedAnimationUpdate = false; }
 
 	const double StartTime = FPlatformTime::Seconds();
 	TArray<TSharedPtr<FJsonValue>> FrameResults;
@@ -3333,8 +3389,7 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 			// ABP: advance the graph by ticking the component up to the target time. We
 			// re-evaluate from the current pose each sample (monotonic since sorted).
 			const float Step = (i == 0) ? T : (T - TimeSamples[i - 1]);
-			if (World) { World->Tick(ELevelTick::LEVELTICK_PauseTick, FMath::Max(0.0f, Step)); }
-			SkelComp->TickComponent(FMath::Max(0.0f, Step), ELevelTick::LEVELTICK_All, nullptr);
+			SkelComp->TickAnimation(FMath::Max(0.0f, Step), false);
 		}
 		else
 		{
@@ -3347,10 +3402,14 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 				}
 			}
 			SkelComp->SetPosition(T, /*bFireNotifies=*/false);
-			if (World) { World->Tick(ELevelTick::LEVELTICK_PauseTick, 0.0f); }
-			SkelComp->TickComponent(0.0f, ELevelTick::LEVELTICK_All, nullptr);
+			SkelComp->TickAnimation(0.0f, false);
 		}
 
+		// No tick function: synchronous evaluation completes before rendering/readback.
+		SkelComp->RefreshBoneTransforms(nullptr);
+		SkelComp->UpdateBounds();
+		SkelComp->MarkRenderTransformDirty();
+		SkelComp->MarkRenderDynamicDataDirty();
 		if (World) { World->SendAllEndOfFrameUpdates(); }
 
 		// --- Shared render path: RT + scene capture + RenderAndSaveCapture ---
@@ -3370,9 +3429,19 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 		CaptureComp->CaptureSource = ESceneCaptureSource::SCS_FinalToneCurveHDR;
 		CaptureComp->ProjectionType = ECameraProjectionMode::Perspective;
 		CaptureComp->FOVAngle = FOV;
+
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureMethod = true;
+		CaptureComp->PostProcessSettings.AutoExposureMethod = EAutoExposureMethod::AEM_Manual;
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+		CaptureComp->PostProcessSettings.AutoExposureApplyPhysicalCameraExposure = false;
+		CaptureComp->PostProcessSettings.bOverride_AutoExposureBias = true;
+		CaptureComp->PostProcessSettings.AutoExposureBias = 0.0f;
 		CaptureComp->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_RenderScenePrimitives;
 		CaptureComp->RegisterComponentWithWorld(World);
-		CaptureComp->SetWorldLocationAndRotation(CameraLocation, CameraRotation);
+		// OnRegister resets ShowFlags from the archetype; apply overrides afterwards.
+		if (bUnlit) { ApplyViewMode(VMI_Unlit, true, CaptureComp->ShowFlags); }
+		const FVector FrameCamera = CameraLocation + (FollowBone.IsEmpty() ? FVector::ZeroVector : SkelComp->GetSocketLocation(FName(*FollowBone)));
+		CaptureComp->SetWorldLocationAndRotation(FrameCamera, CameraRotation);
 
 		const FString FramePath = OutputDir / FString::Printf(TEXT("%s_%03d_t%.2f.png"),
 			*FilenamePrefix, i, T);
@@ -3383,8 +3452,25 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 
 		TSharedPtr<FJsonObject> FrameObj = MakeShared<FJsonObject>();
 		FrameObj->SetNumberField(TEXT("time"), T);
+		if (UAnimSingleNodeInstance* SingleNode = SkelComp->GetSingleNodeInstance())
+		{ FrameObj->SetNumberField(TEXT("animation_time"), SingleNode->GetCurrentTime()); }
+		FrameObj->SetStringField(TEXT("camera_location"), FrameCamera.ToString());
 		FrameObj->SetStringField(TEXT("file"), FramePath);
 		FrameObj->SetBoolField(TEXT("success"), bOk);
+		TSharedPtr<FJsonObject> Bones = MakeShared<FJsonObject>();
+		for (const FName& Bone : InspectBones)
+		{
+			const FTransform Pose = SkelComp->GetSocketTransform(Bone, RTS_Component);
+			TSharedPtr<FJsonObject> Transform = MakeShared<FJsonObject>();
+			const FVector Position = Pose.GetTranslation(), Scale = Pose.GetScale3D();
+			const FQuat Rotation = Pose.GetRotation();
+			auto Numbers = [](std::initializer_list<double> Values) { TArray<TSharedPtr<FJsonValue>> Out; for (double V : Values) { Out.Add(MakeShared<FJsonValueNumber>(V)); } return Out; };
+			Transform->SetArrayField(TEXT("translation"), Numbers({Position.X,Position.Y,Position.Z}));
+			Transform->SetArrayField(TEXT("rotation_xyzw"), Numbers({Rotation.X,Rotation.Y,Rotation.Z,Rotation.W}));
+			Transform->SetArrayField(TEXT("scale"), Numbers({Scale.X,Scale.Y,Scale.Z}));
+			Bones->SetObjectField(Bone.ToString(), Transform);
+		}
+		FrameObj->SetObjectField(TEXT("component_space_bones"), Bones);
 		FrameResults.Add(MakeShared<FJsonValueObject>(FrameObj));
 	}
 
@@ -3397,7 +3483,14 @@ FMonolithActionResult FMonolithEditorActions::HandleCaptureAnimFrames(
 	const double ElapsedMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
 
 	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
-	Result->SetBoolField(TEXT("success"), true);
+	bool bAllFramesOk = true;
+	for (const auto& Frame : FrameResults) { bAllFramesOk &= Frame->AsObject()->GetBoolField(TEXT("success")); }
+	Result->SetBoolField(TEXT("success"), bAllFramesOk);
+	Result->SetBoolField(TEXT("preview_only_overrides"), true);
+	Result->SetStringField(TEXT("material_override"), MaterialPath);
+	Result->SetBoolField(TEXT("unlit"), bUnlit);
+	Result->SetStringField(TEXT("follow_bone"), FollowBone);
+	if (InstanceProperties) { Result->SetObjectField(TEXT("anim_instance_properties"), *InstanceProperties); }
 	Result->SetStringField(TEXT("asset_kind"), AssetKind);
 	Result->SetStringField(TEXT("asset_path"), AssetPath);
 	Result->SetStringField(TEXT("skeleton"), Skeleton ? Skeleton->GetPathName() : FString());
