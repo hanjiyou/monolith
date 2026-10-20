@@ -14,16 +14,21 @@ public class MonolithLogicDriver : ModuleRules
 		if (!bReleaseBuild)
 		{
 			// 1. Check project Plugins/ folder
-			string ProjectPluginsDir = Path.Combine(
-				Target.ProjectFile.Directory.FullName, "Plugins");
-			if (Directory.Exists(ProjectPluginsDir))
+			#region "RHEA CODE BEGIN"
+			if (Target.ProjectFile != null)
 			{
-				bHasLogicDriver = Directory.Exists(
-					Path.Combine(ProjectPluginsDir, "SMSystem"))
-					|| Directory.GetDirectories(
-						ProjectPluginsDir, "LogicDriver*",
-						SearchOption.TopDirectoryOnly).Length > 0;
+				string ProjectPluginsDir = Path.Combine(
+					Target.ProjectFile.Directory.FullName, "Plugins");
+				if (Directory.Exists(ProjectPluginsDir))
+				{
+					bHasLogicDriver = Directory.Exists(
+						Path.Combine(ProjectPluginsDir, "SMSystem"))
+						|| Directory.GetDirectories(
+							ProjectPluginsDir, "LogicDriver*",
+							SearchOption.TopDirectoryOnly).Length > 0;
+				}
 			}
+			#endregion
 
 			// 2. Check Engine Plugins/Marketplace/ folder (Fab install)
 			if (!bHasLogicDriver)

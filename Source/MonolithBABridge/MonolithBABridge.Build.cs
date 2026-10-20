@@ -19,20 +19,25 @@ public class MonolithBABridge : ModuleRules
 		if (!bReleaseBuild)
 		{
 			// 1. Check project Plugins/ folder (manual install or symlink)
-			string ProjectPluginsDir = Path.Combine(
-				Target.ProjectFile.Directory.FullName, "Plugins");
-			if (Directory.Exists(ProjectPluginsDir))
+			#region "RHEA CODE BEGIN"
+			if (Target.ProjectFile != null)
 			{
-				bHasBlueprintAssist = Directory.Exists(
-					Path.Combine(ProjectPluginsDir, "BlueprintAssist"));
-
-				if (!bHasBlueprintAssist)
+				string ProjectPluginsDir = Path.Combine(
+					Target.ProjectFile.Directory.FullName, "Plugins");
+				if (Directory.Exists(ProjectPluginsDir))
 				{
-					bHasBlueprintAssist = Directory.GetDirectories(
-						ProjectPluginsDir, "BlueprintAssist*",
-						SearchOption.TopDirectoryOnly).Length > 0;
+					bHasBlueprintAssist = Directory.Exists(
+						Path.Combine(ProjectPluginsDir, "BlueprintAssist"));
+
+					if (!bHasBlueprintAssist)
+					{
+						bHasBlueprintAssist = Directory.GetDirectories(
+							ProjectPluginsDir, "BlueprintAssist*",
+							SearchOption.TopDirectoryOnly).Length > 0;
+					}
 				}
 			}
+			#endregion
 
 			// 2. Check Engine Plugins/Marketplace/ folder (Fab/launcher install)
 			if (!bHasBlueprintAssist)

@@ -48,16 +48,21 @@ public class MonolithGAS : ModuleRules
 		if (!bReleaseBuild)
 		{
 			// 1. Project Plugins/ folder (manual install or symlink)
-			string ProjectPluginsDir = Path.Combine(
-				Target.ProjectFile.Directory.FullName, "Plugins");
-			if (Directory.Exists(ProjectPluginsDir))
+			#region "RHEA CODE BEGIN"
+			if (Target.ProjectFile != null)
 			{
-				bHasGBA = Directory.Exists(
-					Path.Combine(ProjectPluginsDir, "BlueprintAttributes"))
-					|| Directory.GetDirectories(
-						ProjectPluginsDir, "GameplayAbilities*",
-						SearchOption.TopDirectoryOnly).Length > 0;
+				string ProjectPluginsDir = Path.Combine(
+					Target.ProjectFile.Directory.FullName, "Plugins");
+				if (Directory.Exists(ProjectPluginsDir))
+				{
+					bHasGBA = Directory.Exists(
+						Path.Combine(ProjectPluginsDir, "BlueprintAttributes"))
+						|| Directory.GetDirectories(
+							ProjectPluginsDir, "GameplayAbilities*",
+							SearchOption.TopDirectoryOnly).Length > 0;
+				}
 			}
+			#endregion
 
 			// 2. Engine Plugins/Marketplace/ folder (Fab install)
 			if (!bHasGBA)
