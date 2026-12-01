@@ -76,3 +76,7 @@ exercised. ARC profiles are configuration examples with missing/stale data kept 
 Shared plugin integration and fresh Arc `/Game/Levels/Entry` acceptance still require
 the coordinated deployment window; this independent PASS does not claim that the old
 shared Editor already contains the new module. Use the normal Arc launcher, no Live Coding.
+
+Subsequent shared deployment and actual Entry acceptance completed on 2026-12-02;
+see [the separate integration receipt](2026-12-02-shared-integration.md). The independent
+test scope and limitations above remain unchanged.
