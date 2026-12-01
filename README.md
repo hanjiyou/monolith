@@ -72,6 +72,81 @@ Project-instructions files (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`, etc.) vary
 
 ---
 
+## Graph editor tools
+
+### Native animation state-machine layout
+
+`blueprint.auto_layout` supports `state_machine_layout: "native_avoidance"` for
+one animation state-machine graph selected by `graph_path` or a unique
+`graph_name`. It reads live native widget sizes when that graph is open, otherwise
+measures isolated widgets with an empty detached owner panel, and predicts UE's actual
+transition badge placement, including same-pair transition ordering. It avoids
+states, badges and wires covering state nodes. Line crossings are reported and
+may remain in dense machines. Existing layouts use the legacy mode by default.
+
+```text
+blueprint_query("auto_layout", {
+  "asset_path": "/Game/Example/ABP_Example",
+  "graph_name": "MovementStates",
+  "formatter": "monolith",
+  "state_machine_layout": "native_avoidance",
+  "dry_run": true
+})
+```
+
+The result includes `geometry_before`, `geometry_after`, native measured sizes,
+and proposed coordinates. Desired sizes retain native floating-point precision.
+`dry_run` does not run the native graph panel's
+second-pass layout, edit nodes or dirty assets. For a reviewed proposal, supply
+`state_positions` with every state/conduit/entry exactly once as
+`{"node_guid":"...","x":100,"y":200}`. GUIDs and integer positions are validated,
+and the proposal must pass the same native geometry checks before any writes.
+Without that array, a bounded deterministic search produces a layout.
+
+Applying changes only state/conduit/entry `NodePosX/Y`; native UE widgets remain
+responsible for transition positions and rotation. Connections, node order,
+priorities, rules, defaults, comment boxes and their sizes are preserved. Compile
+and save are explicit separate operations. This mode requires interactive Slate,
+`layout_mode: "all"`, and `preserve_state_machines: false`; graph batches,
+self-transitions and unsupported node configurations are rejected without writes.
+
+### Node comment visibility
+
+Use the editor console (or the Output Log command field) to control node comment
+bubbles without changing Blueprint assets:
+
+```text
+Monolith.CommentBubbles hide
+Monolith.CommentBubbles show
+Monolith.CommentBubbles toggle
+Monolith.CommentBubbles status
+Monolith.CommentBubbles hide "Trace:"
+```
+
+`hide` masks all nonempty node comment bubbles in open standard graph editors.
+The optional, case-sensitive text prefix limits which comments are masked.
+Comment boxes are unaffected. Newly opened or rebuilt graph views inherit the
+active mask automatically (within 0.25 seconds).
+
+`show` restores the native display, including each node's original expanded or
+collapsed preference; it does not force previously collapsed bubbles open.
+`toggle` switches between hidden and native display. `status` reports the policy
+and the number of masked node views. Use a prefix only with `hide` or `toggle`.
+
+The setting lasts for this editor process only and starts in native display mode.
+It does not edit comments, node flags, positions, connections, defaults, or graph
+logic; it does not load, compile, dirty, or save assets. No project configuration
+or asset path is required. Closing Monolith restores the original view contents.
+
+The same control is available through MCP:
+
+```text
+blueprint_query("comment_bubbles", {"mode": "hide", "text_prefix": "Trace:"})
+blueprint_query("comment_bubbles", {"mode": "show"})
+```
+
+---
+
 ## Standalone tools
 
 Two zero-dependency C++ executables ship in `Binaries/` and work without the editor:

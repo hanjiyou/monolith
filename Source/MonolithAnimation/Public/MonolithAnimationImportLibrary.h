@@ -5,6 +5,7 @@
 class USkeleton;
 class USkeletalMesh;
 class UPhysicsAsset;
+class UAnimSequence;
 
 /** Generic editor import capabilities; source ownership and policy belong to the caller. */
 UCLASS()
@@ -14,6 +15,12 @@ class MONOLITHANIMATION_API UMonolithAnimationImportLibrary : public UBlueprintF
 public:
     UFUNCTION(BlueprintCallable, Category="Monolith|Animation Import")
     static bool UseLegacyFbxImporter();
+    /** Synchronize source-model sampling through the engine's standard Populated notification. */
+    UFUNCTION(BlueprintCallable, Category="Monolith|Animation Import")
+    static bool FinalizeSequenceSourceModel(UAnimSequence* Sequence);
+    /** Synchronize only this sequence's current-platform DDC and report actual compression readiness. Never edits source data. */
+    UFUNCTION(BlueprintCallable, Category="Monolith|Animation Import")
+    static FString PrepareSequenceCompressedReadback(UAnimSequence* Sequence);
     /** Create a new empty PhysicsAsset without auto-generated bodies or preview UI. Never replaces. */
     UFUNCTION(BlueprintCallable, Category="Monolith|Animation Import")
     static UPhysicsAsset* CreateEmptyPhysicsAsset(const FString& PackagePath);

@@ -16,6 +16,7 @@
 #include "MonolithBlueprintTemplateActions.h"
 #include "MonolithBlueprintGraphExportActions.h"
 #include "MonolithBlueprintLayoutActions.h"
+#include "MonolithBlueprintCommentView.h"
 #include "MonolithBlueprintSpawnActions.h"
 #include "MonolithMotionMatchingScaffoldActions.h"
 #include "MonolithBlueprintBulkFillAdapter.h"
@@ -47,6 +48,7 @@ void FMonolithBlueprintModule::StartupModule()
 	FMonolithBlueprintTemplateActions::RegisterActions(Registry);
 	FMonolithBlueprintGraphExportActions::RegisterActions(Registry);
 	FMonolithBlueprintLayoutActions::RegisterActions(Registry);
+	FMonolithBlueprintCommentView::Startup(Registry);
 	FMonolithBlueprintSpawnActions::RegisterActions(Registry);
 
 	// Sprint 5 — Motion Matching Action Pack (Pillar D): character/actor BP scaffolding.
@@ -57,11 +59,12 @@ void FMonolithBlueprintModule::StartupModule()
 	// central bulk_fill.apply / describe.schema dispatchers (Phase 0).
 	FMonolithBlueprintBulkFillAdapter::Register();
 
-	UE_LOG(LogMonolith, Log, TEXT("Monolith — Blueprint module loaded (110 actions + bulk_fill/describe adapter)"));
+	UE_LOG(LogMonolith, Log, TEXT("Monolith — Blueprint module loaded (actions + bulk_fill/describe adapter)"));
 }
 
 void FMonolithBlueprintModule::ShutdownModule()
 {
+	FMonolithBlueprintCommentView::Shutdown();
 	FMonolithBlueprintBulkFillAdapter::Unregister();
 	FMonolithToolRegistry::Get().UnregisterNamespace(TEXT("blueprint"));
 }

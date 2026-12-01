@@ -18,8 +18,129 @@
 #include "UObject/UnrealType.h"
 #include "UObject/EnumProperty.h"
 #include "UObject/Class.h"
+#if WITH_RHEA_CODE
+#include "Engine/Engine.h"
+#include "Animation/CachedAnimDataLibrary.h"
+#endif
 
 DEFINE_LOG_CATEGORY_STATIC(LogMonolithAnimRuntime, Log, All);
+
+#pragma region "RHEA CODE BEGIN"
+FMonolithAnimStateNameBatch UMonolithAnimationRuntimeLibrary::ResolveAnimStateNames(
+	UAnimInstance* InAnimInstance,
+	const TArray<FMonolithAnimStateNameQuery>& InQueries)
+{
+	FMonolithAnimStateNameBatch Batch;
+#if WITH_RHEA_CODE
+	// 线程校验先于任何 UObject 读取，且仅接受调用方已绑定的实例。
+	if (!IsInGameThread())
+	{
+		Batch.Error = TEXT("game_thread_required");
+		return Batch;
+	}
+	if (InQueries.Num() < 1 || InQueries.Num() > 32)
+	{
+		Batch.Error = TEXT("query_count_must_be_1_to_32");
+		return Batch;
+	}
+	if (!IsValid(InAnimInstance) || InAnimInstance->IsTemplate())
+	{
+		Batch.Error = TEXT("valid_runtime_anim_instance_required");
+		return Batch;
+	}
+	UWorld* World = InAnimInstance->GetWorld();
+	const USkeletalMeshComponent* Component = InAnimInstance->GetSkelMeshComponent();
+	if (!IsValid(World) || World->WorldType != EWorldType::PIE || World->bIsTearingDown ||
+		!IsValid(Component) || !Component->IsRegistered() || Component->GetWorld() != World)
+	{
+		Batch.Error = TEXT("registered_live_PIE_component_required");
+		return Batch;
+	}
+	// 仍存活的旧实例不等于组件当前实例；const 重载只读访问当前链接列表。
+	if (Component->GetAnimInstance() != InAnimInstance &&
+		Component->GetPostProcessInstance() != InAnimInstance &&
+		!Component->GetLinkedAnimInstances().Contains(InAnimInstance))
+	{
+		Batch.Error = TEXT("anim_instance_not_currently_attached");
+		return Batch;
+	}
+	Batch.AnimInstance = InAnimInstance;
+	Batch.AnimClass = InAnimInstance->GetClass();
+	IAnimClassInterface* Interface = IAnimClassInterface::GetFromClass(InAnimInstance->GetClass());
+	if (!Interface)
+	{
+		Batch.Error = TEXT("anim_class_interface_unavailable");
+		return Batch;
+	}
+
+	// 与引擎名称解析保持相同的运行时节点顺序，不将 baked 数组下标当节点索引。
+	TArray<TPair<int32, const FBakedAnimationStateMachine*>> Machines;
+	const TArray<FStructProperty*>& Properties = Interface->GetAnimNodeProperties();
+	for (int32 NodeIndex = 0; NodeIndex < Properties.Num(); ++NodeIndex)
+	{
+		const FStructProperty* Property = Properties[Properties.Num() - 1 - NodeIndex];
+		if (!Property || !Property->Struct || !Property->Struct->IsChildOf(FAnimNode_StateMachine::StaticStruct()))
+		{
+			continue;
+		}
+		FAnimNode_StateMachine* Node = Property->ContainerPtrToValuePtr<FAnimNode_StateMachine>(InAnimInstance);
+		const FBakedAnimationStateMachine* Description = Node ? InAnimInstance->GetMachineDescription(Interface, Node) : nullptr;
+		if (!Description)
+		{
+			Batch.Error = TEXT("runtime_machine_description_unavailable");
+			return Batch;
+		}
+		Machines.Emplace(NodeIndex, Description);
+	}
+
+	Batch.Results.Reserve(InQueries.Num());
+	for (const FMonolithAnimStateNameQuery& Query : InQueries)
+	{
+		FMonolithAnimStateNameResolution& Result = Batch.Results.AddDefaulted_GetRef();
+		Result.StateMachineName = Query.StateMachineName;
+		Result.StateName = Query.StateName;
+		if (Query.StateMachineName.IsNone() || Query.StateName.IsNone() ||
+			Query.StateMachineName.ToString().Len() > 128 || Query.StateName.ToString().Len() > 128)
+		{
+			continue;
+		}
+		int32 MatchedMachineIndex = INDEX_NONE;
+		int32 MatchedStateIndex = INDEX_NONE;
+		for (const auto& Machine : Machines)
+		{
+			if (Machine.Value->MachineName != Query.StateMachineName)
+			{
+				continue;
+			}
+			++Result.MachineMatchCount;
+			for (int32 StateIndex = 0; StateIndex < Machine.Value->States.Num(); ++StateIndex)
+			{
+				if (Machine.Value->States[StateIndex].StateName == Query.StateName)
+				{
+					++Result.StateMatchCount;
+					MatchedMachineIndex = Machine.Key;
+					MatchedStateIndex = StateIndex;
+				}
+			}
+		}
+		// 独立返回两种计数；重复机器即使仅含一个同名状态也不能使用首匹配缓存。
+		Result.Status = Result.MachineMatchCount == 0 ? EMonolithAnimStateNameStatus::MissingMachine :
+			Result.MachineMatchCount > 1 ? EMonolithAnimStateNameStatus::AmbiguousMachine :
+			Result.StateMatchCount == 0 ? EMonolithAnimStateNameStatus::MissingState :
+			Result.StateMatchCount > 1 ? EMonolithAnimStateNameStatus::AmbiguousState : EMonolithAnimStateNameStatus::Unique;
+		if (Result.Status == EMonolithAnimStateNameStatus::Unique)
+		{
+			Result.MachineIndex = MatchedMachineIndex;
+			Result.StateIndex = MatchedStateIndex;
+		}
+	}
+	Batch.bSucceeded = true;
+#else
+	Batch.Error = TEXT("native_name_resolution_extension_disabled");
+#endif
+	return Batch;
+}
+#pragma endregion
 
 namespace
 {
@@ -36,6 +157,14 @@ namespace
 	FAnimPIELookup FindAnimInstanceInPIE(const TSharedPtr<FJsonObject>& Params)
 	{
 		FAnimPIELookup Result;
+#if WITH_RHEA_CODE
+		// 所有精确目标解析均留在游戏线程，不能先读取 Editor world 再判断线程。
+		if (!IsInGameThread())
+		{
+			Result.Error = FMonolithActionResult::Error(TEXT("game_thread_required"));
+			return Result;
+		}
+#endif
 
 		FString ActorName = Params->GetStringField(TEXT("actor"));
 		if (ActorName.IsEmpty())
@@ -51,6 +180,40 @@ namespace
 		}
 
 		FWorldContext* PIEContext = GEditor ? GEditor->GetPIEWorldContext() : nullptr;
+#if WITH_RHEA_CODE
+		const bool bExact = Params->HasField(TEXT("world_path")) ||
+			Params->HasField(TEXT("linked_layer_class")) || Params->HasField(TEXT("states"));
+		if (bExact)
+		{
+			// 新选择器必须明确当前 world 和组件；缺失时不得回落到默认 server/main。
+			FString WorldPath;
+			if (!IsInGameThread() || !Params->TryGetStringField(TEXT("world_path"), WorldPath) ||
+				WorldPath.IsEmpty() || WorldPath.Len() > 1024 || ComponentName.IsEmpty())
+			{
+				Result.Error = FMonolithActionResult::Error(TEXT("Exact observation requires game thread, world_path and component_name"));
+				return Result;
+			}
+			PIEContext = nullptr;
+			int32 WorldMatches = 0;
+			if (GEngine)
+			{
+				for (const FWorldContext& Context : GEngine->GetWorldContexts())
+				{
+					if (Context.WorldType == EWorldType::PIE && IsValid(Context.World()) &&
+						!Context.World()->bIsTearingDown && Context.World()->GetPathName() == WorldPath)
+					{
+						++WorldMatches;
+						PIEContext = GEngine->GetWorldContextFromWorld(Context.World());
+					}
+				}
+			}
+			if (WorldMatches != 1)
+			{
+				Result.Error = FMonolithActionResult::Error(TEXT("Exact PIE world missing or ambiguous; no fallback"));
+				return Result;
+			}
+		}
+#endif
 		if (!PIEContext || !PIEContext->World())
 		{
 			Result.Error = FMonolithActionResult::Error(TEXT("PIE not running — start Play-In-Editor first"));
@@ -60,9 +223,23 @@ namespace
 
 		for (TActorIterator<AActor> It(PIEWorld); It; ++It)
 		{
-			if (It->GetActorLabel() == ActorName || It->GetName() == ActorName)
+			bool bMatchesActor = It->GetActorLabel() == ActorName || It->GetName() == ActorName;
+#if WITH_RHEA_CODE
+			bMatchesActor |= bExact && It->GetPathName() == ActorName;
+#endif
+			if (bMatchesActor)
 			{
+#if WITH_RHEA_CODE
+				if (bExact && Result.Actor)
+				{
+					Result.Error = FMonolithActionResult::Error(TEXT("Exact actor is ambiguous"));
+					return Result;
+				}
+#endif
 				Result.Actor = *It;
+#if WITH_RHEA_CODE
+				if (bExact) continue;
+#endif
 				break;
 			}
 		}
@@ -78,7 +255,17 @@ namespace
 			if (!MC) continue;
 			if (ComponentName.IsEmpty() || MC->GetName() == ComponentName)
 			{
+#if WITH_RHEA_CODE
+				if (bExact && Result.MeshComp)
+				{
+					Result.Error = FMonolithActionResult::Error(TEXT("Exact component is ambiguous"));
+					return Result;
+				}
+#endif
 				Result.MeshComp = MC;
+#if WITH_RHEA_CODE
+				if (bExact) continue;
+#endif
 				break;
 			}
 		}
@@ -92,6 +279,39 @@ namespace
 		}
 
 		Result.AnimInstance = Result.MeshComp->GetAnimInstance();
+#if WITH_RHEA_CODE
+		if (Params->HasField(TEXT("linked_layer_class")))
+		{
+			FString ClassPath;
+			if (!Params->TryGetStringField(TEXT("linked_layer_class"), ClassPath) || ClassPath.IsEmpty() || ClassPath.Len() > 512)
+			{
+				Result.Error = FMonolithActionResult::Error(TEXT("linked_layer_class must be an exact class path"));
+				return Result;
+			}
+			Result.AnimInstance = nullptr;
+			int32 Matches = 0;
+			const USkeletalMeshComponent* Component = Result.MeshComp;
+			for (UAnimInstance* Linked : Component->GetLinkedAnimInstances())
+			{
+				if (IsValid(Linked) && Linked->GetClass()->GetPathName() == ClassPath)
+				{
+					++Matches;
+					Result.AnimInstance = Linked;
+				}
+			}
+			if (Matches != 1)
+			{
+				Result.Error = FMonolithActionResult::Error(TEXT("Linked AnimInstance missing or ambiguous; no main-instance fallback"));
+				return Result;
+			}
+		}
+		if (bExact && (!IsValid(Result.AnimInstance) || !Result.MeshComp->IsRegistered() ||
+			Result.AnimInstance->GetWorld() != PIEWorld || Result.MeshComp->GetWorld() != PIEWorld))
+		{
+			Result.Error = FMonolithActionResult::Error(TEXT("Exact current PIE binding unavailable"));
+			return Result;
+		}
+#endif
 		Result.bSuccess = true;
 		return Result;
 	}
@@ -335,6 +555,11 @@ void FMonolithAnimationRuntimeActions::RegisterActions(FMonolithToolRegistry& Re
 		FParamSchemaBuilder()
 			.Required(TEXT("actor"), TEXT("string"), TEXT("Actor label or name in the PIE world"))
 			.Optional(TEXT("component_name"), TEXT("string"), TEXT("Skeletal mesh component name (if the actor has multiple)"))
+#if WITH_RHEA_CODE
+			.Optional(TEXT("world_path"), TEXT("string"), TEXT("Exact current PIE UWorld object path. Required with linked_layer_class or states; no default-world fallback. Exact mode also requires component_name and unique actor/component selection."))
+			.Optional(TEXT("linked_layer_class"), TEXT("string"), TEXT("Exact class object path of one currently attached linked AnimInstance; requires world_path/component_name, never loads or creates a layer or falls back to main."))
+			.Optional(TEXT("states"), TEXT("array"), TEXT("1..32 objects containing only machine and state name strings (1..128 chars). Returns independent match counts and UNKNOWN for missing/duplicate names; only unique names receive weight/relevancy-time values. Requires world_path/component_name."))
+#endif
 			.Optional(TEXT("variables"), TEXT("array"), TEXT("Anim-instance variable names to read live via reflection. Supports dotted member paths (e.g. 'Movement.Speed') that descend nested structs, matching UserDefinedStruct members by their friendly (authored) name. Struct-member traversal only; array/map indexing is not supported."))
 			.Optional(TEXT("bones"), TEXT("array"), TEXT("Bone names (strings) to report world-space transforms for"))
 			.Optional(TEXT("sockets"), TEXT("array"), TEXT("Socket names (strings) to report world-space transforms for"))
@@ -351,6 +576,35 @@ void FMonolithAnimationRuntimeActions::RegisterActions(FMonolithToolRegistry& Re
 
 FMonolithActionResult FMonolithAnimationRuntimeActions::HandleSamplePIEAnimInstance(const TSharedPtr<FJsonObject>& Params)
 {
+#if WITH_RHEA_CODE
+	TArray<FMonolithAnimStateNameQuery> StateQueries;
+	if (Params->HasField(TEXT("states")))
+	{
+		const TArray<TSharedPtr<FJsonValue>>* Requested = nullptr;
+		if (!Params->TryGetArrayField(TEXT("states"), Requested) || !Requested || Requested->Num() < 1 || Requested->Num() > 32)
+		{
+			return FMonolithActionResult::Error(TEXT("states must contain 1..32 machine/state pairs"));
+		}
+		for (const TSharedPtr<FJsonValue>& Value : *Requested)
+		{
+			if (!Value.IsValid() || Value->Type != EJson::Object)
+			{
+				return FMonolithActionResult::Error(TEXT("Each states item must be a machine/state object"));
+			}
+			const TSharedPtr<FJsonObject> Item = Value->AsObject();
+			FString MachineName, StateName;
+			if (!Item.IsValid() || Item->Values.Num() != 2 ||
+				!Item->TryGetStringField(TEXT("machine"), MachineName) || !Item->TryGetStringField(TEXT("state"), StateName) ||
+				MachineName.IsEmpty() || StateName.IsEmpty() || MachineName.Len() > 128 || StateName.Len() > 128)
+			{
+				return FMonolithActionResult::Error(TEXT("Each states item requires only bounded nonempty machine/state names"));
+			}
+			FMonolithAnimStateNameQuery& Query = StateQueries.AddDefaulted_GetRef();
+			Query.StateMachineName = FName(*MachineName);
+			Query.StateName = FName(*StateName);
+		}
+	}
+#endif
 	FAnimPIELookup Lookup = FindAnimInstanceInPIE(Params);
 	if (!Lookup.bSuccess) return Lookup.Error;
 
@@ -378,6 +632,73 @@ FMonolithActionResult FMonolithAnimationRuntimeActions::HandleSamplePIEAnimInsta
 		return FMonolithActionResult::Success(Root);
 	}
 	Root->SetStringField(TEXT("anim_instance_class"), AnimInstance->GetClass()->GetPathName());
+#if WITH_RHEA_CODE
+	// 返回实际选择身份，不能用 actor 标签替代 local-client/linked-instance 证据。
+	Root->SetStringField(TEXT("world_path"), AnimInstance->GetWorld()->GetPathName());
+	Root->SetNumberField(TEXT("world_time"), AnimInstance->GetWorld()->GetTimeSeconds());
+	Root->SetNumberField(TEXT("net_mode"), static_cast<int32>(AnimInstance->GetWorld()->GetNetMode()));
+	Root->SetStringField(TEXT("actor_path"), Lookup.Actor->GetPathName());
+	Root->SetStringField(TEXT("component_path"), MeshComp->GetPathName());
+	Root->SetStringField(TEXT("anim_instance_path"), AnimInstance->GetPathName());
+	if (!StateQueries.IsEmpty())
+	{
+		const FMonolithAnimStateNameBatch Batch = UMonolithAnimationRuntimeLibrary::ResolveAnimStateNames(AnimInstance, StateQueries);
+		if (!Batch.bSucceeded || Batch.AnimInstance != AnimInstance || Batch.AnimClass != AnimInstance->GetClass())
+		{
+			return FMonolithActionResult::Error(FString(TEXT("State name resolution unavailable: ")) + Batch.Error);
+		}
+		TArray<TSharedPtr<FJsonValue>> StateRows;
+		for (const FMonolithAnimStateNameResolution& Resolution : Batch.Results)
+		{
+			TSharedPtr<FJsonObject> Row = MakeShared<FJsonObject>();
+			Row->SetStringField(TEXT("machine"), Resolution.StateMachineName.ToString());
+			Row->SetStringField(TEXT("state"), Resolution.StateName.ToString());
+			Row->SetNumberField(TEXT("machine_match_count"), Resolution.MachineMatchCount);
+			Row->SetNumberField(TEXT("state_match_count"), Resolution.StateMatchCount);
+			const FString Status = StaticEnum<EMonolithAnimStateNameStatus>()->GetNameStringByValue(static_cast<int64>(Resolution.Status));
+			Row->SetStringField(TEXT("resolution_status"), Status);
+			const bool bUnique = Resolution.Status == EMonolithAnimStateNameStatus::Unique;
+			Row->SetStringField(TEXT("status"), bUnique ? TEXT("KNOWN") : TEXT("UNKNOWN"));
+			if (!bUnique)
+			{
+				Row->SetStringField(TEXT("reason"), Status);
+			}
+			else
+			{
+				FCachedAnimStateData State;
+				State.StateMachineName = Resolution.StateMachineName;
+				State.StateName = Resolution.StateName;
+				FCachedAnimRelevancyData Relevancy;
+				Relevancy.StateMachineName = Resolution.StateMachineName;
+				Relevancy.StateName = Resolution.StateName;
+				Row->SetNumberField(TEXT("machine_index"), Resolution.MachineIndex);
+				Row->SetNumberField(TEXT("state_index"), Resolution.StateIndex);
+				const auto AddNumber = [&Row](const TCHAR* InKey, float InValue)
+				{
+					TSharedPtr<FJsonObject> Field = MakeShared<FJsonObject>();
+					Field->SetStringField(TEXT("status"), FMath::IsFinite(InValue) ? TEXT("KNOWN") : TEXT("UNKNOWN"));
+					if (FMath::IsFinite(InValue))
+					{
+						Field->SetNumberField(TEXT("value"), InValue);
+					}
+					else
+					{
+						Field->SetStringField(TEXT("reason"), TEXT("nonfinite_state_value"));
+					}
+					Row->SetObjectField(InKey, Field);
+				};
+				AddNumber(TEXT("machine_weight"), AnimInstance->GetInstanceMachineWeight(Resolution.MachineIndex));
+				AddNumber(TEXT("weight"), UCachedAnimDataLibrary::StateMachine_GetLocalWeight(AnimInstance, State));
+				AddNumber(TEXT("global_weight"), UCachedAnimDataLibrary::StateMachine_GetGlobalWeight(AnimInstance, State));
+				AddNumber(TEXT("relevant_time"), UCachedAnimDataLibrary::StateMachine_GetRelevantAnimTime(AnimInstance, Relevancy));
+				AddNumber(TEXT("remaining_seconds"), UCachedAnimDataLibrary::StateMachine_GetRelevantAnimTimeRemaining(AnimInstance, Relevancy));
+				AddNumber(TEXT("remaining_fraction"), UCachedAnimDataLibrary::StateMachine_GetRelevantAnimTimeRemainingFraction(AnimInstance, Relevancy));
+			}
+			StateRows.Add(MakeShared<FJsonValueObject>(Row));
+		}
+		Root->SetArrayField(TEXT("configured_states"), StateRows);
+	}
+#endif
 
 	// ── Active state-machine state(s) ────────────────────────────────
 	TArray<TSharedPtr<FJsonValue>> StateMachinesArr;
@@ -547,6 +868,17 @@ FMonolithActionResult FMonolithAnimationRuntimeActions::HandleSamplePIEAnimInsta
 		// with a synthetic params blob (actor + optional component name).
 		TSharedPtr<FJsonObject> CmpParams = MakeShared<FJsonObject>();
 		CmpParams->SetStringField(TEXT("actor"), CompareActor);
+#if WITH_RHEA_CODE
+		// 显式 world/layer 选择也约束对照对象，禁止一侧悄然回落到默认 world/main。
+		for (const TCHAR* Key : { TEXT("world_path"), TEXT("linked_layer_class") })
+		{
+			FString Selector;
+			if (Params->TryGetStringField(Key, Selector))
+			{
+				CmpParams->SetStringField(Key, Selector);
+			}
+		}
+#endif
 		FString CmpComponent;
 		if (Params->TryGetStringField(TEXT("compare_component_name"), CmpComponent) && !CmpComponent.IsEmpty())
 		{

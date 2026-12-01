@@ -190,6 +190,23 @@ bool FMonolithStateTransitionLaneLayoutTest::RunTest(const FString&)
         Result.Result->GetIntegerField(TEXT("overlap_count")), 0);
 	TestEqual(TEXT("State-machine strategy is reported"),
 		Result.Result->GetStringField(TEXT("layout_strategy")), FString(TEXT("state_machine")));
+    Params->SetBoolField(TEXT("dry_run"),false);
+    auto Positioned=FMonolithBlueprintLayoutActions::HandleAutoLayout(Params);
+    if (!TestTrue(TEXT("State fixture positioned"),Positioned.bSuccess)) return false;
+    TMap<FString,FIntPoint> Original;
+    for (UEdGraphNode* Node : Graph->Nodes) Original.Add(Node->GetName(),FIntPoint(Node->NodePosX,Node->NodePosY));
+    Params->SetBoolField(TEXT("dry_run"),true);Params->RemoveField(TEXT("graph_path"));
+    Params->SetBoolField(TEXT("all_graphs"),true);Params->SetBoolField(TEXT("preserve_state_machines"),true);
+    auto Kept=FMonolithBlueprintLayoutActions::HandleAutoLayout(Params);
+    TestTrue(TEXT("Preserved state-machine batch succeeds"),Kept.bSuccess && Kept.Result->GetBoolField(TEXT("success")));
+    if (Kept.bSuccess)
+    {
+        TestEqual(TEXT("State container included in coverage"),Kept.Result->GetIntegerField(TEXT("graph_count")),1);
+        TestEqual(TEXT("State container explicitly preserved"),Kept.Result->GetIntegerField(TEXT("preserved_state_machine_count")),1);
+        TestEqual(TEXT("Preserved container predicts no movement"),Kept.Result->GetIntegerField(TEXT("nodes_repositioned")),0);
+    }
+    for (UEdGraphNode* Node : Graph->Nodes)
+        TestEqual(TEXT("Preserved state coordinates untouched"),FIntPoint(Node->NodePosX,Node->NodePosY),Original[Node->GetName()]);
     return true;
 }
 
@@ -266,6 +283,7 @@ bool FMonolithDetachedWidgetLayoutTest::RunTest(const FString&)
     Node->CreateNewGuid();
     Node->NodePosX = 123;
     Node->CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Boolean, TEXT("LongParameterNameForWidgetMeasurement"));
+    Node->CreatePin(EGPD_Input, UEdGraphSchema_K2::PC_Boolean, TEXT("SecondMeasuredRow"));
     Graph->AddNode(Node, false, false);
     auto Params = MakeShared<FJsonObject>();
     Params->SetStringField(TEXT("asset_path"), BP->GetPathName());
@@ -273,13 +291,90 @@ bool FMonolithDetachedWidgetLayoutTest::RunTest(const FString&)
     Params->SetStringField(TEXT("formatter"), TEXT("monolith"));
     Params->SetStringField(TEXT("size_source"), TEXT("widget"));
     Params->SetBoolField(TEXT("dry_run"), true);
+    // Measurement excludes temporary preview controls and restores the user's
+    // existing debug selection without creating a preview scene.
+    BP->GeneratedClass = UEdGraphNode::StaticClass();
+    UObject* DebugSelection = Node;
+    BP->SetObjectBeingDebugged(DebugSelection);
     auto Result = FMonolithBlueprintLayoutActions::HandleAutoLayout(Params);
+    TestEqual(TEXT("Detached measurement restores the debug selection"), BP->GetObjectBeingDebugged(), DebugSelection);
+    BP->SetObjectBeingDebugged(nullptr);
     if (!TestTrue(TEXT("Detached widget layout succeeds"), Result.bSuccess)) return false;
     const auto& Sizes = Result.Result->GetArrayField(TEXT("node_sizes"));
     TestEqual(TEXT("One actual widget measured"), Sizes.Num(), 1);
     if (Sizes.Num()) TestTrue(TEXT("Width measured"), Sizes[0]->AsObject()->GetNumberField(TEXT("width")) > 0);
+    if (Sizes.Num())
+    {
+        const auto& Pins = Sizes[0]->AsObject()->GetArrayField(TEXT("pin_offsets"));
+        TestEqual(TEXT("Both pin icons measured"), Pins.Num(), 2);
+        if (Pins.Num() == 2)
+            TestTrue(TEXT("Input rows have distinct measured heights"),
+                Pins[0]->AsObject()->GetNumberField(TEXT("y")) != Pins[1]->AsObject()->GetNumberField(TEXT("y")));
+    }
+    TestEqual(TEXT("The actual optimizer is reported"), Result.Result->GetStringField(TEXT("dataflow_optimizer")), FString(TEXT("global_pins_routes_v2")));
     TestEqual(TEXT("Dry run preserves position"), Node->NodePosX, 123);
     TestNull(TEXT("No asset editor instantiated"), GEditor->GetEditorSubsystem<UAssetEditorSubsystem>()->FindEditorForAsset(BP, false));
     return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMonolithParallelGraphLayoutTest,
+    "Monolith.Blueprint.Layout.ParallelBatchSingleWriter",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMonolithParallelGraphLayoutTest::RunTest(const FString&)
+{
+    UBlueprint* BP=NewObject<UBlueprint>(GetTransientPackage(),NAME_None,RF_Transactional);
+    TArray<UEdGraphNode*> AllNodes;
+    for (int32 G=0;G<8;++G)
+    {
+        UEdGraph* Graph=NewObject<UEdGraph>(BP,FName(*FString::Printf(TEXT("Parallel_%d"),G)),RF_Transactional);
+        Graph->Schema=UEdGraphSchema_K2::StaticClass();BP->UbergraphPages.Add(Graph);
+        TArray<UEdGraphNode*> Nodes;
+        for (int32 I=0;I<26;++I)
+        {
+            UEdGraphNode* N=NewObject<UK2Node_VariableGet>(Graph,NAME_None,RF_Transactional);
+            N->CreateNewGuid();N->NodePosX=123;N->NodePosY=456;
+            N->CreatePin(EGPD_Input,UEdGraphSchema_K2::PC_Boolean,TEXT("In"));
+            N->CreatePin(EGPD_Output,UEdGraphSchema_K2::PC_Boolean,TEXT("Out"));
+            Graph->AddNode(N,false,false);Nodes.Add(N);AllNodes.Add(N);
+        }
+        for (int32 I=1;I<25;++I)
+        {
+            Nodes[0]->Pins[1]->MakeLinkTo(Nodes[I]->Pins[0]);
+            Nodes[I]->Pins[1]->MakeLinkTo(Nodes[25]->Pins[0]);
+        }
+    }
+    auto P=MakeShared<FJsonObject>();P->SetStringField(TEXT("asset_path"),BP->GetPathName());
+    P->SetBoolField(TEXT("all_graphs"),true);P->SetBoolField(TEXT("dry_run"),true);
+    P->SetStringField(TEXT("formatter"),TEXT("monolith"));P->SetNumberField(TEXT("jobs"),1);
+    auto Serial=FMonolithBlueprintLayoutActions::HandleAutoLayout(P);
+    if (!TestTrue(TEXT("Serial batch succeeds"),Serial.bSuccess)) return false;
+    P->SetNumberField(TEXT("jobs"),4);
+    auto Parallel=FMonolithBlueprintLayoutActions::HandleAutoLayout(P);
+    if (!TestTrue(TEXT("Parallel batch succeeds"),Parallel.bSuccess)) return false;
+    TestEqual(TEXT("All graphs covered"),Parallel.Result->GetIntegerField(TEXT("graph_count")),8);
+    TestEqual(TEXT("Four pure compute workers used"),Parallel.Result->GetIntegerField(TEXT("workers_used")),4);
+    TestTrue(TEXT("Pure computations overlap"),Parallel.Result->GetIntegerField(TEXT("peak_compute_concurrency"))>1);
+    TestEqual(TEXT("Only game thread owns writes"),Parallel.Result->GetStringField(TEXT("write_owner")),FString(TEXT("game_thread")));
+    const auto& A=Serial.Result->GetArrayField(TEXT("graphs"));const auto& B=Parallel.Result->GetArrayField(TEXT("graphs"));
+    for (int32 G=0;G<A.Num();++G)
+    {
+        const auto& Left=A[G]->AsObject()->GetArrayField(TEXT("positions"));const auto& Right=B[G]->AsObject()->GetArrayField(TEXT("positions"));
+        for (int32 I=0;I<Left.Num();++I)
+        {
+            TestEqual(TEXT("Serial/parallel X identical"),Left[I]->AsObject()->GetNumberField(TEXT("x")),Right[I]->AsObject()->GetNumberField(TEXT("x")));
+            TestEqual(TEXT("Serial/parallel Y identical"),Left[I]->AsObject()->GetNumberField(TEXT("y")),Right[I]->AsObject()->GetNumberField(TEXT("y")));
+        }
+    }
+    for (UEdGraphNode* Node : AllNodes) TestEqual(TEXT("Workers cannot modify nodes"),Node->NodePosX,123);
+    P->SetBoolField(TEXT("dry_run"),false);
+    auto Applied=FMonolithBlueprintLayoutActions::HandleAutoLayout(P);
+    TestTrue(TEXT("One owner applies batch"),Applied.bSuccess && Applied.Result->GetBoolField(TEXT("write_performed")));
+    P->SetBoolField(TEXT("dry_run"),true);
+    auto Repeat=FMonolithBlueprintLayoutActions::HandleAutoLayout(P);
+    TestTrue(TEXT("Repeated parallel layout stable"),Repeat.bSuccess && Repeat.Result->GetIntegerField(TEXT("nodes_repositioned"))==0);
+    P->SetNumberField(TEXT("jobs"),0);
+    TestFalse(TEXT("Invalid worker count rejected"),FMonolithBlueprintLayoutActions::HandleAutoLayout(P).bSuccess);
+    return true;
+}
+
 #endif

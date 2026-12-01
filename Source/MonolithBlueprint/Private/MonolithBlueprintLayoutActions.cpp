@@ -22,7 +22,16 @@
 #include "GraphEditor.h"
 #include "SGraphPanel.h"
 #include "SGraphNode.h"
+#include "SGraphPin.h"
+#include "Layout/ArrangedWidget.h"
+#include "Layout/ArrangedChildren.h"
+#include "MonolithDataflowLayout.h"
+#include "MonolithNativeStateMachineLayout.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Async/Async.h"
+#include "Misc/ScopeExit.h"
+#include <atomic>
+#include <chrono>
 
 // ============================================================================
 //  Registration
@@ -80,6 +89,11 @@ void FMonolithBlueprintLayoutActions::RegisterActions(FMonolithToolRegistry& Reg
 			.Optional(TEXT("graph_name"), TEXT("string"), TEXT("Graph name (default: EventGraph); ambiguous names fail"))
 			.Optional(TEXT("graph_path"), TEXT("string"), TEXT("Exact graph object path, including nested graphs"))
 			.Optional(TEXT("all_graphs"), TEXT("boolean"), TEXT("Process every graph, including animation states and transition rules"), TEXT("false"))
+			.Optional(TEXT("graph_paths"), TEXT("array"), TEXT("Batch of exact graph paths; excludes all_graphs and single-graph selectors"))
+			.Optional(TEXT("jobs"), TEXT("integer"), TEXT("Pure layout compute workers for a graph batch, 1-16; graph access and writes stay on the game thread"), TEXT("4"))
+			.Optional(TEXT("preserve_state_machines"), TEXT("boolean"), TEXT("Include state-machine containers in coverage but retain their existing coordinates"), TEXT("false"))
+			.Optional(TEXT("state_machine_layout"), TEXT("string"), TEXT("legacy (default), or native_avoidance: single animation state-machine graph, isolated native widget sizes, only state/entry coordinate writes"), TEXT("legacy"))
+			.Optional(TEXT("state_positions"), TEXT("array"), TEXT("native_avoidance only: reviewed coordinates for every state/conduit/entry, each {node_guid,x,y}; omit for automatic collision avoidance"))
 			.Optional(TEXT("dry_run"), TEXT("boolean"), TEXT("Return proposed coordinates without modifying assets; built-in formatter only"), TEXT("false"))
 			.Optional(TEXT("size_source"), TEXT("string"), TEXT("estimated (headless) or widget (detached Slate graph at 1:1, no asset preview; fail if unavailable)"), TEXT("estimated"))
 			.Optional(TEXT("horizontal_spacing"), TEXT("integer"), TEXT("Horizontal spacing between layers in pixels"), TEXT("350"))
@@ -96,6 +110,193 @@ void FMonolithBlueprintLayoutActions::RegisterActions(FMonolithToolRegistry& Reg
 
 namespace
 {
+	// Only the game thread populates the capture. Worker lambdas receive the
+	// independent STL input vector, never this context or any graph/node object.
+	struct FPureLayoutInput
+	{
+		std::vector<MonolithDataflowLayout::Node> Nodes;
+		std::vector<MonolithDataflowLayout::Edge> Edges;
+		double Horizontal = 350, Vertical = 80;
+	};
+	struct FLayoutBatchCapture
+	{
+		std::vector<FPureLayoutInput> Inputs;
+		TArray<FString> GraphPaths;
+	};
+	thread_local FLayoutBatchCapture* GLayoutBatchCapture = nullptr;
+
+	bool IsStateMachineContainer(const UEdGraph* Graph)
+	{
+		for (const UClass* Class=Graph->GetClass(); Class; Class=Class->GetSuperClass())
+			if (Class->GetFName()==FName(TEXT("AnimationStateMachineGraph"))) return true;
+		return false;
+	}
+
+	FMonolithActionResult HandleLayoutBatch(UBlueprint* BP, const TArray<UEdGraph*>& Graphs,
+		const TSharedPtr<FJsonObject>& Params, bool DryRun, bool AllGraphs, int32 Jobs, bool PreserveMachines)
+	{
+		if (!IsInGameThread()) return FMonolithActionResult::Error(TEXT("Graph snapshots and the single layout writer require the game thread."));
+		const double SnapshotStart=FPlatformTime::Seconds();
+		FLayoutBatchCapture Capture;
+		TArray<TSharedPtr<FJsonValue>> Reports;
+		TMap<FString,int32> ReportIndices;
+		{
+			TGuardValue<FLayoutBatchCapture*> Scope(GLayoutBatchCapture,&Capture);
+			for (UEdGraph* Graph : Graphs)
+			{
+				auto Child=MakeShared<FJsonObject>();Child->Values=Params->Values;
+				Child->RemoveField(TEXT("graph_paths"));Child->RemoveField(TEXT("graph_name"));
+				Child->SetBoolField(TEXT("all_graphs"),false);Child->SetBoolField(TEXT("dry_run"),true);
+				Child->SetStringField(TEXT("formatter"),TEXT("monolith"));Child->SetStringField(TEXT("graph_path"),Graph->GetPathName());
+				auto Reply=FMonolithBlueprintLayoutActions::HandleAutoLayout(Child);
+				if (!Reply.bSuccess)
+				{
+					if (!Capture.GraphPaths.IsEmpty() && Capture.GraphPaths.Last()==Graph->GetPathName()) {Capture.GraphPaths.Pop();Capture.Inputs.pop_back();}
+					Reply.Result=MakeShared<FJsonObject>();Reply.Result->SetStringField(TEXT("graph_path"),Graph->GetPathName());
+					Reply.Result->SetStringField(TEXT("error"),Reply.ErrorMessage);Reply.Result->SetStringField(TEXT("disposition"),TEXT("error"));
+					Reply.Result->SetNumberField(TEXT("total_nodes"),Graph->Nodes.Num());Reply.Result->SetNumberField(TEXT("nodes_repositioned"),0);
+					Reply.Result->SetArrayField(TEXT("positions"),{});Reply.Result->SetArrayField(TEXT("node_sizes"),{});
+				}
+				ReportIndices.Add(Graph->GetPathName(),Reports.Num());
+				Reports.Add(MakeShared<FJsonValueObject>(Reply.Result));
+			}
+		}
+		const double SnapshotSeconds=FPlatformTime::Seconds()-SnapshotStart;
+		auto Inputs=std::move(Capture.Inputs);
+		std::vector<MonolithDataflowLayout::Result> Results(Inputs.size());
+		std::vector<double> Durations(Inputs.size(),0);
+		std::vector<int> WorkerIndices(Inputs.size(),0);
+		std::atomic<size_t> Next{0};std::atomic<int> Active{0},Peak{0};
+		const int32 WorkerCount=FMath::Min(Jobs,static_cast<int32>(Inputs.size()));
+		const double ComputeStart=FPlatformTime::Seconds();
+		TArray<TFuture<void>> Workers;
+		for (int32 Worker=0;Worker<WorkerCount;++Worker)
+		{
+			Workers.Add(Async(EAsyncExecution::ThreadPool,[&Inputs,&Results,&Durations,&WorkerIndices,&Next,&Active,&Peak,Worker]()
+			{
+				for (;;)
+				{
+					const size_t I=Next.fetch_add(1);if (I>=Inputs.size()) break;
+					const int Running=Active.fetch_add(1)+1;int Previous=Peak.load();
+					while (Running>Previous && !Peak.compare_exchange_weak(Previous,Running)) {}
+					const auto Start=std::chrono::steady_clock::now();
+					Results[I]=MonolithDataflowLayout::Arrange(Inputs[I].Nodes,Inputs[I].Edges,Inputs[I].Horizontal,Inputs[I].Vertical);
+					Durations[I]=std::chrono::duration<double>(std::chrono::steady_clock::now()-Start).count();
+					WorkerIndices[I]=Worker;Active.fetch_sub(1);
+				}
+			}));
+		}
+		for (auto& Worker : Workers) Worker.Wait();
+		const double ComputeSeconds=FPlatformTime::Seconds()-ComputeStart;
+		double TotalCompute=0;
+		for (int32 I=0;I<Capture.GraphPaths.Num();++I)
+		{
+			auto Report=Reports[ReportIndices[Capture.GraphPaths[I]]]->AsObject();
+			const auto& Original=Report->GetArrayField(TEXT("node_sizes"));
+			const auto& PriorPositions=Report->GetArrayField(TEXT("positions"));
+			if (Results[I].Positions.size()!=static_cast<size_t>(Original.Num()))
+				return FMonolithActionResult::Error(TEXT("Incomplete pure layout result; no graph was changed."));
+			TArray<TSharedPtr<FJsonValue>> Positions;int32 Moves=0,MaxLayer=0;
+			for (int32 N=0;N<Original.Num();++N)
+			{
+				auto P=MakeShared<FJsonObject>();P->Values=PriorPositions[N]->AsObject()->Values;
+				const int32 X=FMath::RoundToInt(Results[I].Positions[N].X)+50,Y=FMath::RoundToInt(Results[I].Positions[N].Y)+50;
+				P->SetNumberField(TEXT("x"),X);P->SetNumberField(TEXT("y"),Y);Positions.Add(MakeShared<FJsonValueObject>(P));
+				if (X!=Original[N]->AsObject()->GetIntegerField(TEXT("original_x")) || Y!=Original[N]->AsObject()->GetIntegerField(TEXT("original_y"))) ++Moves;
+				MaxLayer=FMath::Max(MaxLayer,Results[I].Layers[N]);
+			}
+			Report->SetArrayField(TEXT("positions"),Positions);Report->SetNumberField(TEXT("nodes_repositioned"),Moves);
+			Report->SetNumberField(TEXT("layers"),MaxLayer+1);Report->RemoveField(TEXT("layer_info"));
+			Report->SetNumberField(TEXT("compute_seconds"),Durations[I]);Report->SetNumberField(TEXT("compute_worker"),WorkerIndices[I]);
+			TotalCompute+=Durations[I];
+		}
+		int32 TotalMoves=0,Preserved=0,Empty=0,Errors=0;
+		for (int32 G=0;G<Graphs.Num();++G)
+		{
+			auto Report=Reports[G]->AsObject();
+			if (Report->HasField(TEXT("error"))) {++Errors;continue;}
+			const int32 Nodes=Report->GetIntegerField(TEXT("total_nodes"));
+			const bool KeepMachine=PreserveMachines && IsStateMachineContainer(Graphs[G]);
+			if (!Nodes) {Report->SetStringField(TEXT("disposition"),TEXT("empty"));++Empty;}
+			else if (KeepMachine || Nodes==1)
+			{
+				const auto& Sizes=Report->GetArrayField(TEXT("node_sizes"));const auto& Positions=Report->GetArrayField(TEXT("positions"));
+				for (int32 N=0;N<Sizes.Num();++N)
+				{
+					Positions[N]->AsObject()->SetNumberField(TEXT("x"),Sizes[N]->AsObject()->GetNumberField(TEXT("original_x")));
+					Positions[N]->AsObject()->SetNumberField(TEXT("y"),Sizes[N]->AsObject()->GetNumberField(TEXT("original_y")));
+				}
+				Report->SetNumberField(TEXT("nodes_repositioned"),0);
+				Report->SetStringField(TEXT("disposition"),KeepMachine?TEXT("preserved_state_machine"):TEXT("single_node"));
+				if (KeepMachine) {Report->RemoveField(TEXT("overlap_count"));Report->SetStringField(TEXT("geometry_policy"),TEXT("preserved_coordinates_not_reflowed"));}
+				if (KeepMachine) ++Preserved;
+			}
+			else Report->SetStringField(TEXT("disposition"),Report->GetIntegerField(TEXT("nodes_repositioned"))?TEXT("arranged"):TEXT("unchanged"));
+			Report->SetBoolField(TEXT("dry_run"),DryRun);
+			if (!Report->HasField(TEXT("layout_strategy"))) Report->SetStringField(TEXT("layout_strategy"),TEXT("sugiyama"));
+			// Check every computed rectangle before the single writer begins.
+			const auto& Positions=Report->GetArrayField(TEXT("positions"));const auto& Sizes=Report->GetArrayField(TEXT("node_sizes"));
+			if (!KeepMachine) for (int32 A=0;A<Positions.Num();++A) for (int32 B=A+1;B<Positions.Num();++B)
+			{
+				auto PA=Positions[A]->AsObject(),PB=Positions[B]->AsObject(),SA=Sizes[A]->AsObject(),SB=Sizes[B]->AsObject();
+				if (PA->GetNumberField(TEXT("x"))<PB->GetNumberField(TEXT("x"))+SB->GetNumberField(TEXT("width")) && PB->GetNumberField(TEXT("x"))<PA->GetNumberField(TEXT("x"))+SA->GetNumberField(TEXT("width")) &&
+					PA->GetNumberField(TEXT("y"))<PB->GetNumberField(TEXT("y"))+SB->GetNumberField(TEXT("height")) && PB->GetNumberField(TEXT("y"))<PA->GetNumberField(TEXT("y"))+SA->GetNumberField(TEXT("height")))
+					{Report->SetStringField(TEXT("error"),TEXT("Overlapping batch candidate; no graph was changed."));Report->SetStringField(TEXT("disposition"),TEXT("error"));}
+			}
+			if (Report->HasField(TEXT("error"))) ++Errors;
+			TotalMoves+=Report->GetIntegerField(TEXT("nodes_repositioned"));
+		}
+		const double ApplyStart=FPlatformTime::Seconds();
+		if (!DryRun && TotalMoves && !Errors)
+		{
+			FScopedTransaction Transaction(NSLOCTEXT("Monolith","BatchLayout","Monolith: apply computed graph layouts"));BP->Modify();
+			for (int32 G=0;G<Graphs.Num();++G)
+			{
+				auto Report=Reports[G]->AsObject();if (!Report->GetIntegerField(TEXT("nodes_repositioned"))) continue;
+				UEdGraph* Graph=Graphs[G];Graph->Modify();
+				TMap<FString,TSharedPtr<FJsonObject>> Positions,Sizes;
+				for (const auto& Value : Report->GetArrayField(TEXT("positions"))) Positions.Add(Value->AsObject()->GetStringField(TEXT("node_name")),Value->AsObject());
+				for (const auto& Value : Report->GetArrayField(TEXT("node_sizes"))) Sizes.Add(Value->AsObject()->GetStringField(TEXT("node_id")),Value->AsObject());
+				for (UEdGraphNode* Node : Graph->Nodes)
+				{
+					if (!Node) continue;
+					if (const auto* P=Positions.Find(Node->GetName()))
+					{
+						const int32 X=(*P)->GetIntegerField(TEXT("x")),Y=(*P)->GetIntegerField(TEXT("y"));
+						if (Node->NodePosX!=X || Node->NodePosY!=Y) {Node->Modify();Node->NodePosX=X;Node->NodePosY=Y;}
+					}
+				}
+				for (UEdGraphNode* Node : Graph->Nodes)
+				{
+					if (!Node) continue;
+					UEdGraphNode_Comment* Comment=Cast<UEdGraphNode_Comment>(Node);if (!Comment) continue;
+					int32 MinX=MAX_int32,MinY=MAX_int32,MaxX=MIN_int32,MaxY=MIN_int32;
+					for (const auto& Pair : Sizes)
+					{
+						auto Size=Pair.Value;const int32 OX=Size->GetIntegerField(TEXT("original_x")),OY=Size->GetIntegerField(TEXT("original_y"));
+						if (OX<Comment->NodePosX || OX>Comment->NodePosX+Comment->NodeWidth || OY<Comment->NodePosY || OY>Comment->NodePosY+Comment->NodeHeight) continue;
+						auto P=Positions[Pair.Key];const int32 X=P->GetIntegerField(TEXT("x")),Y=P->GetIntegerField(TEXT("y"));
+						MinX=FMath::Min(MinX,X);MinY=FMath::Min(MinY,Y);MaxX=FMath::Max(MaxX,X+Size->GetIntegerField(TEXT("width")));MaxY=FMath::Max(MaxY,Y+Size->GetIntegerField(TEXT("height")));
+					}
+					if (MinX!=MAX_int32) {Comment->Modify();Comment->NodePosX=MinX-40;Comment->NodePosY=MinY-70;Comment->NodeWidth=MaxX-MinX+80;Comment->NodeHeight=MaxY-MinY+110;}
+				}
+				Graph->NotifyGraphChanged();
+			}
+			FBlueprintEditorUtils::MarkBlueprintAsModified(BP);
+		}
+		auto Result=MakeShared<FJsonObject>();Result->SetArrayField(TEXT("graphs"),Reports);
+		TArray<TSharedPtr<FJsonValue>> Paths;for (UEdGraph* Graph : Graphs) Paths.Add(MakeShared<FJsonValueString>(Graph->GetPathName()));
+		Result->SetArrayField(TEXT("graph_paths"),Paths);Result->SetStringField(TEXT("mode"),AllGraphs?TEXT("all_live_graphs"):TEXT("scoped_graphs"));
+		Result->SetBoolField(TEXT("dry_run"),DryRun);Result->SetNumberField(TEXT("graph_count"),Graphs.Num());
+		Result->SetBoolField(TEXT("success"),Errors==0);Result->SetNumberField(TEXT("failed_graph_count"),Errors);
+		Result->SetBoolField(TEXT("write_performed"),!DryRun && TotalMoves>0 && Errors==0);
+		Result->SetNumberField(TEXT("jobs_requested"),Jobs);Result->SetNumberField(TEXT("workers_used"),WorkerCount);Result->SetNumberField(TEXT("peak_compute_concurrency"),Peak.load());
+		Result->SetNumberField(TEXT("compute_seconds_total"),TotalCompute);Result->SetNumberField(TEXT("compute_wall_seconds"),ComputeSeconds);Result->SetNumberField(TEXT("snapshot_seconds"),SnapshotSeconds);
+		Result->SetNumberField(TEXT("apply_seconds"),FPlatformTime::Seconds()-ApplyStart);Result->SetNumberField(TEXT("nodes_repositioned"),TotalMoves);
+		Result->SetStringField(TEXT("write_owner"),TEXT("game_thread"));Result->SetNumberField(TEXT("preserved_state_machine_count"),Preserved);Result->SetNumberField(TEXT("empty_graph_count"),Empty);
+		return FMonolithActionResult::Success(Result);
+	}
+
 	// --- Node classification ---
 	enum class ELayoutNodeKind : uint8
 	{
@@ -113,6 +314,8 @@ namespace
 		int32 ToNode;
 		int32 Weight;   // 5 for exec, 1 for data
 		bool bReversed; // True if this was a back-edge (cycle breaking)
+		const UEdGraphPin* FromPin = nullptr;
+		const UEdGraphPin* ToPin = nullptr;
 	};
 
 	// --- Per-node layout data ---
@@ -229,6 +432,17 @@ namespace
 	void EstimateNodeSize(FLayoutNode& LN)
 	{
 		MonolithBlueprintNodeGeometry::EstimateNodeSize(LN.GraphNode, LN.EstWidth, LN.EstHeight);
+	}
+
+	void MeasureDescendantWidgets(const TSharedRef<SWidget>& Widget, const FGeometry& Geometry,
+		const TSet<TSharedRef<SWidget>>& Targets, TMap<TSharedRef<SWidget>, FArrangedWidget>& Found)
+	{
+		if (Found.Num() == Targets.Num()) return;
+		if (Targets.Contains(Widget)) Found.Add(Widget, FArrangedWidget(Widget, Geometry));
+		FArrangedChildren Children(EVisibility::Visible);
+		Widget->ArrangeChildren(Geometry, Children);
+		for (int32 I=0; I<Children.Num(); ++I)
+			MeasureDescendantWidgets(Children[I].Widget, Children[I].Geometry, Targets, Found);
 	}
 
 	/** The node's footprint at the position it held when layout started. */
@@ -382,6 +596,17 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 	}
 	bool bAllGraphs = false;
 	Params->TryGetBoolField(TEXT("all_graphs"), bAllGraphs);
+	const int32 Jobs=Params->HasField(TEXT("jobs"))?static_cast<int32>(Params->GetNumberField(TEXT("jobs"))):4;
+	if (Jobs<1 || Jobs>16) return FMonolithActionResult::Error(TEXT("jobs must be between 1 and 16."));
+	bool PreserveMachines=false;Params->TryGetBoolField(TEXT("preserve_state_machines"),PreserveMachines);
+	FString StateMachineLayout=TEXT("legacy");Params->TryGetStringField(TEXT("state_machine_layout"),StateMachineLayout);
+	if (StateMachineLayout!=TEXT("legacy") && StateMachineLayout!=TEXT("native_avoidance"))
+		return FMonolithActionResult::Error(TEXT("state_machine_layout must be legacy or native_avoidance."));
+	if (Params->HasField(TEXT("state_positions")) && StateMachineLayout!=TEXT("native_avoidance"))
+		return FMonolithActionResult::Error(TEXT("state_positions requires state_machine_layout=native_avoidance."));
+	if (StateMachineLayout==TEXT("native_avoidance") && (bAllGraphs || Params->HasField(TEXT("graph_paths")) || PreserveMachines || LayoutMode!=TEXT("all") || Formatter==TEXT("blueprint_assist")))
+		return FMonolithActionResult::Error(TEXT("native_avoidance requires one exact graph, layout_mode=all and preserve_state_machines=false; graph batches and Blueprint Assist are unsupported."));
+	const bool HasGraphPaths=Params->HasField(TEXT("graph_paths"));
 	if (HSpacing < 32 || VSpacing < 16)
 		return FMonolithActionResult::Error(TEXT("Spacing must be at least 32 horizontal and 16 vertical."));
 	if (bDryRun && Formatter == TEXT("blueprint_assist"))
@@ -396,35 +621,27 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 		SeenGraphs.Add(G); return false;
 	});
 	Graphs.Sort([](const UEdGraph& A, const UEdGraph& B) { return A.GetPathName() < B.GetPathName(); });
-	if (bAllGraphs)
+	if (bAllGraphs || HasGraphPaths)
 	{
 		if (LayoutMode != TEXT("all") || Params->HasField(TEXT("graph_path")) || Params->HasField(TEXT("graph_name")))
-			return FMonolithActionResult::Error(TEXT("all_graphs requires layout_mode=all and no graph selector."));
-		// Validate every graph before applying any coordinates.
-		for (int32 Pass = 0; Pass < (bDryRun ? 1 : 2); ++Pass)
+			return FMonolithActionResult::Error(TEXT("Graph batches require layout_mode=all and no single-graph selector."));
+		if (bAllGraphs && HasGraphPaths) return FMonolithActionResult::Error(TEXT("Choose all_graphs or graph_paths, not both."));
+		if (HasGraphPaths)
 		{
-			TArray<TSharedPtr<FJsonValue>> Results;
-			for (UEdGraph* G : Graphs)
+			const TArray<TSharedPtr<FJsonValue>>* Requested=nullptr;
+			if (!Params->TryGetArrayField(TEXT("graph_paths"),Requested) || !Requested || Requested->IsEmpty())
+				return FMonolithActionResult::Error(TEXT("graph_paths must be a nonempty array of exact paths."));
+			TSet<FString> Paths;
+			for (const auto& Value : *Requested)
 			{
-				auto Child = MakeShared<FJsonObject>();
-				Child->Values = Params->Values;
-				Child->SetBoolField(TEXT("all_graphs"), false);
-				Child->SetBoolField(TEXT("dry_run"), Pass == 0);
-				Child->SetStringField(TEXT("formatter"), TEXT("monolith"));
-				Child->SetStringField(TEXT("graph_path"), G->GetPathName());
-				FMonolithActionResult R = HandleAutoLayout(Child);
-				if (!R.bSuccess) return R;
-				Results.Add(MakeShared<FJsonValueObject>(R.Result));
+				const FString Path=Value->AsString();
+				if (Path.IsEmpty() || Paths.Contains(Path) || !Graphs.ContainsByPredicate([&](UEdGraph* G){return G->GetPathName()==Path;}))
+					return FMonolithActionResult::Error(TEXT("Every batch graph path must name one unique live graph; no graph was changed."));
+				Paths.Add(Path);
 			}
-			if (bDryRun || Pass == 1)
-			{
-				auto R = MakeShared<FJsonObject>();
-				R->SetArrayField(TEXT("graphs"), Results);
-				R->SetBoolField(TEXT("dry_run"), bDryRun);
-				R->SetNumberField(TEXT("graph_count"), Results.Num());
-				return FMonolithActionResult::Success(R);
-			}
+			Graphs.RemoveAll([&](UEdGraph* G){return !Paths.Contains(G->GetPathName());});
 		}
+		return HandleLayoutBatch(BP,Graphs,Params,bDryRun,bAllGraphs,Jobs,PreserveMachines);
 	}
 	FString GraphPath;
 	Params->TryGetStringField(TEXT("graph_path"), GraphPath);
@@ -444,6 +661,8 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 	}
 
 	// --- Formatter dispatch ---
+	if (StateMachineLayout==TEXT("native_avoidance"))
+		return MonolithNativeStateMachineLayout::Handle(BP,Graph,Params,bDryRun);
 	if (Formatter == TEXT("auto") || Formatter == TEXT("blueprint_assist"))
 	{
 		bool bExplicitBA = (Formatter == TEXT("blueprint_assist"));
@@ -607,10 +826,21 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 			}
 		}
 	}
+	TMap<const UEdGraphPin*, FVector2D> PinOffsets;
 	// Measure actual UE node widgets, not NodeWidth (often zero for auto-sized nodes).
 	// Prepass computes Slate desired sizes at graph scale 1.0, independent of screen DPI.
 	if (SizeSource == TEXT("widget"))
 	{
+		// Preview/PIE debug controls are not persistent graph content. In
+		// particular, a SequencePlayer slider otherwise changes node height
+		// when the generated-class debug map is refreshed during package reload.
+		// Keep the user's debug selection intact after the detached measurement.
+		UObject* PreviousDebugObject = BP->GetObjectBeingDebugged();
+		if (PreviousDebugObject) BP->SetObjectBeingDebugged(nullptr);
+		ON_SCOPE_EXIT
+		{
+			if (PreviousDebugObject) BP->SetObjectBeingDebugged(PreviousDebugObject);
+		};
 		// Measure real graph widgets without creating an asset editor or animation preview.
 		// Batch layout must not instantiate linked animation instances just to obtain sizes.
 		TSharedRef<SGraphEditor> GraphEditor = SNew(SGraphEditor).GraphToEdit(Graph).IsEditable(false);
@@ -633,6 +863,31 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 			{ MeasurementError = LN.GraphNode->GetName(); break; }
 			LN.EstWidth = FMath::CeilToFloat(Size.X);
 			LN.EstHeight = FMath::CeilToFloat(Size.Y);
+			// Arrange the detached widget at 1:1 and measure pin ICON centers. A
+			// prepass alone supplies sizes but not cached screen-space geometry.
+			TArray<TSharedRef<SWidget>> Pins;
+			Widget->GetPins(Pins);
+			TSet<TSharedRef<SWidget>> Images;
+			TMap<const UEdGraphPin*, TSharedRef<SWidget>> PinImages;
+			for (const TSharedRef<SWidget>& PinWidget : Pins)
+			{
+				TSharedRef<SGraphPin> Pin = StaticCastSharedRef<SGraphPin>(PinWidget);
+				if (Pin->GetPinObj() && Pin->GetPinImageWidget().IsValid())
+				{
+					TSharedRef<SWidget> Image = Pin->GetPinImageWidget().ToSharedRef();
+					Images.Add(Image);
+					PinImages.Add(Pin->GetPinObj(), Image);
+				}
+			}
+			const FGeometry Geometry = FGeometry::MakeRoot(Size, FSlateLayoutTransform());
+			TMap<TSharedRef<SWidget>, FArrangedWidget> Arranged;
+			MeasureDescendantWidgets(Widget.ToSharedRef(), Geometry, Images, Arranged);
+			for (const auto& Pair : PinImages)
+			{
+				if (const FArrangedWidget* Found = Arranged.Find(Pair.Value))
+					PinOffsets.Add(Pair.Key, FVector2D(Geometry.AbsoluteToLocal(
+						Found->Geometry.LocalToAbsolute(Found->Geometry.GetLocalSize()/2))));
+			}
 		}
 		GraphEditor->SetViewLocation(OldView, OldZoom);
 		if (!MeasurementError.IsEmpty()) return FMonolithActionResult::Error(FString::Printf(
@@ -648,6 +903,21 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 		Size->SetNumberField(TEXT("height"), LN.EstHeight);
 		Size->SetNumberField(TEXT("original_x"), LN.OrigX);
 		Size->SetNumberField(TEXT("original_y"), LN.OrigY);
+		TArray<TSharedPtr<FJsonValue>> Pins;
+		for (const UEdGraphPin* Pin : LN.GraphNode->Pins)
+		{
+			if (!Pin) continue;
+			if (const FVector2D* Offset = PinOffsets.Find(Pin))
+			{
+				auto P = MakeShared<FJsonObject>();
+				P->SetStringField(TEXT("name"), Pin->PinName.ToString());
+				P->SetStringField(TEXT("direction"), Pin->Direction == EGPD_Output ? TEXT("output") : TEXT("input"));
+				P->SetNumberField(TEXT("x"), Offset->X);
+				P->SetNumberField(TEXT("y"), Offset->Y);
+				Pins.Add(MakeShared<FJsonValueObject>(P));
+			}
+		}
+		Size->SetArrayField(TEXT("pin_offsets"), Pins);
 		NodeSizes.Add(MakeShared<FJsonValueObject>(Size));
 	}
 
@@ -661,7 +931,10 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 			if (!Pin || Pin->Direction != EGPD_Output) continue;
 
 			bool bExec = IsExecPin(Pin);
-			int32 Weight = bExec ? 5 : 1;
+			const bool bPose = Pin->PinType.PinCategory == UEdGraphSchema_K2::PC_Struct
+				&& Pin->PinType.PinSubCategoryObject.IsValid()
+				&& Pin->PinType.PinSubCategoryObject->GetName().Contains(TEXT("PoseLink"));
+			int32 Weight = (bExec || bPose) ? 5 : 1;
 
 			for (const UEdGraphPin* LinkedPin : Pin->LinkedTo)
 			{
@@ -676,7 +949,8 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 				bool bDuplicate = false;
 				for (int32 EI : LayoutNodes[NI].OutEdges)
 				{
-					if (LayoutEdges[EI].ToNode == *TargetIdx)
+					if (LayoutEdges[EI].ToNode == *TargetIdx && LayoutEdges[EI].FromPin == Pin
+						&& LayoutEdges[EI].ToPin == LinkedPin)
 					{
 						// Upgrade weight if this is an exec edge on an existing data edge
 						if (Weight > LayoutEdges[EI].Weight) LayoutEdges[EI].Weight = Weight;
@@ -692,6 +966,8 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 				E.ToNode = *TargetIdx;
 				E.Weight = Weight;
 				E.bReversed = false;
+				E.FromPin = Pin;
+				E.ToPin = LinkedPin;
 
 				LayoutNodes[NI].OutEdges.Add(EdgeIdx);
 				LayoutNodes[*TargetIdx].InEdges.Add(EdgeIdx);
@@ -1205,6 +1481,42 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 			}
 		}
 
+		if (!bStateMachineLayout && LayoutMode == TEXT("all"))
+		{
+			std::vector<MonolithDataflowLayout::Node> Nodes;
+			std::vector<MonolithDataflowLayout::Edge> Edges;
+			for (const FLayoutNode& LN : LayoutNodes)
+				Nodes.push_back({LN.EstWidth, LN.EstHeight, LN.Layer});
+			for (const FLayoutEdge& E : LayoutEdges)
+			{
+				if (E.bReversed) continue;
+				const FVector2D* From = PinOffsets.Find(E.FromPin);
+				const FVector2D* To = PinOffsets.Find(E.ToPin);
+				const FVector2D A = From ? *From : FVector2D(LayoutNodes[E.FromNode].EstWidth, LayoutNodes[E.FromNode].EstHeight/2);
+				const FVector2D B = To ? *To : FVector2D(0, LayoutNodes[E.ToNode].EstHeight/2);
+				Edges.push_back({E.FromNode, E.ToNode, static_cast<double>(E.Weight), A.X, A.Y, B.X, B.Y});
+			}
+			if (GLayoutBatchCapture && LayoutNodes.Num()>1)
+			{
+				GLayoutBatchCapture->Inputs.push_back({std::move(Nodes),std::move(Edges),static_cast<double>(HSpacing),static_cast<double>(VSpacing)});
+				GLayoutBatchCapture->GraphPaths.Add(Graph->GetPathName());
+			}
+			else
+			{
+			const auto Arranged = MonolithDataflowLayout::Arrange(Nodes, Edges, HSpacing, VSpacing);
+			MaxLayer = *std::max_element(Arranged.Layers.begin(), Arranged.Layers.end());
+			Layers.SetNum(MaxLayer+1);
+			for (TArray<int32>& Layer : Layers) Layer.Reset();
+			for (int32 I=0; I<LayoutNodes.Num(); ++I)
+			{
+				LayoutNodes[I].FinalX = FMath::RoundToInt(Arranged.Positions[I].X);
+				LayoutNodes[I].FinalY = FMath::RoundToInt(Arranged.Positions[I].Y);
+				LayoutNodes[I].Layer = Arranged.Layers[I];
+				Layers[Arranged.Layers[I]].Add(I);
+			}
+			}
+		}
+
 		// Translate so min position = (50, 50)
 		int32 MinX = INT32_MAX, MinY = INT32_MAX;
 		for (const FLayoutNode& LN : LayoutNodes)
@@ -1290,6 +1602,7 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 		R->SetStringField(TEXT("layout_mode"), LayoutMode);
 		R->SetStringField(TEXT("formatter_used"), TEXT("monolith"));
 		R->SetStringField(TEXT("layout_strategy"), bStateMachineLayout ? TEXT("state_machine") : TEXT("sugiyama"));
+		R->SetStringField(TEXT("dataflow_optimizer"), !bStateMachineLayout && LayoutMode == TEXT("all") ? TEXT("global_pins_routes_v2") : TEXT("existing_strategy"));
 		R->SetNumberField(TEXT("horizontal_spacing"), HSpacing);
 		R->SetNumberField(TEXT("vertical_spacing"), VSpacing);
 		R->SetNumberField(TEXT("overlap_count"), 0);
@@ -1386,6 +1699,7 @@ FMonolithActionResult FMonolithBlueprintLayoutActions::HandleAutoLayout(const TS
 	ResultJson->SetStringField(TEXT("layout_mode"), LayoutMode);
 	ResultJson->SetStringField(TEXT("formatter_used"), TEXT("monolith"));
 	ResultJson->SetStringField(TEXT("layout_strategy"), bStateMachineLayout ? TEXT("state_machine") : TEXT("sugiyama"));
+	ResultJson->SetStringField(TEXT("dataflow_optimizer"), !bStateMachineLayout && LayoutMode == TEXT("all") ? TEXT("global_pins_routes_v2") : TEXT("existing_strategy"));
 	ResultJson->SetNumberField(TEXT("horizontal_spacing"), HSpacing);
 	ResultJson->SetNumberField(TEXT("vertical_spacing"), VSpacing);
 
