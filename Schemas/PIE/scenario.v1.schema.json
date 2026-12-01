@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Monolith PIE scenario v1",
+  "type": "object",
+  "required": ["schema", "steps"],
+  "properties": {
+    "schema": {"const":"monolith.pie.scenario.v1"},
+    "bindings": {"type":"object", "maxProperties":64, "propertyNames":{"minLength":1,"maxLength":64}, "additionalProperties":{"type":"string","minLength":1,"maxLength":64}},
+    "steps": {"type":"array", "minItems":1, "maxItems":256, "items":{"oneOf":[
+      {"type":"object","required":["op","game_seconds"],"additionalProperties":false,"properties":{
+        "op":{"const":"wait"},"game_seconds":{"type":"number","minimum":0,"maximum":60}}},
+      {"type":"object","required":["op","path","compare"],"additionalProperties":false,"properties":{
+        "op":{"const":"wait_until"},"path":{"type":"string","pattern":"^/","maxLength":256},
+        "compare":{"enum":["eq","gt","gte","lt","lte","exists"]},"value":{"type":["number","boolean","string"],"maxLength":256},
+        "timeout_game_seconds":{"type":"number","minimum":0.001,"maximum":60}},
+        "allOf":[
+          {"if":{"properties":{"compare":{"not":{"const":"exists"}}}},"then":{"required":["value"]}},
+          {"if":{"properties":{"compare":{"enum":["gt","gte","lt","lte"]}}},"then":{"properties":{"value":{"type":"number"}}}}
+        ]},
+      {"type":"object","required":["op"],"additionalProperties":false,"properties":{
+        "op":{"enum":["key_down","key_up"]},"key":{"type":"string","minLength":1,"maxLength":64},"binding":{"type":"string","minLength":1,"maxLength":64}},
+        "oneOf":[{"required":["key"],"not":{"required":["binding"]}},{"required":["binding"],"not":{"required":["key"]}}]},
+      {"type":"object","required":["op"],"additionalProperties":false,"properties":{
+        "op":{"const":"tap"},"key":{"type":"string","minLength":1,"maxLength":64},"binding":{"type":"string","minLength":1,"maxLength":64},
+        "hold_game_seconds":{"type":"number","minimum":0.001,"maximum":30}},
+        "oneOf":[{"required":["key"],"not":{"required":["binding"]}},{"required":["binding"],"not":{"required":["key"]}}]},
+      {"type":"object","required":["op","value"],"additionalProperties":false,"properties":{
+        "op":{"const":"set_axis"},"key":{"type":"string","minLength":1,"maxLength":64},"binding":{"type":"string","minLength":1,"maxLength":64},"value":{"type":"number","minimum":-1,"maximum":1}},
+        "oneOf":[{"required":["key"],"not":{"required":["binding"]}},{"required":["binding"],"not":{"required":["key"]}}]},
+      {"type":"object","required":["op"],"additionalProperties":false,"properties":{
+        "op":{"const":"mouse_delta"},"x":{"type":"number","minimum":-10000,"maximum":10000},"y":{"type":"number","minimum":-10000,"maximum":10000}}}
+    ]}}
+  },
+  "additionalProperties": false,
+  "$comment": "Persisted plan only. Owner session/token are separate request arguments. Live validation additionally checks FKey types, symbolic resolution and held-key ownership before input."
+}

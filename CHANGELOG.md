@@ -13,10 +13,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   steps, actual movement/animation-identity snapshots, explicit same-process extra
   observation targets, bounded cursor evidence and asynchronous JSONL persistence.
   Project-specific observation providers use a public modular-feature interface.
-  Sessions do not start/stop PIE or change maps/settings; animation graph/player
-  providers, automatic network pairing and SavedMove receipts remain separate work.
+  Sessions do not start/stop PIE or change maps/settings. Automatic network pairing
+  and SavedMove receipts require separate project integration.
 - `monolith-pie-testing` skill source and v1 API/evidence contract. Legacy Monolith
   input, stop and map-load paths now coordinate with active managed sessions.
+- PIE implementation 0.2: semantic FKey bindings, sample-based `wait_until`, configured
+  reflection probes/read-only getters, and `runtime_animation` observation of actual
+  instances, variables, montage, supported relevant players/state machines and cached
+  bone/socket transforms. Freshness, parallel-task skips and truncation stay explicit.
+  Added a standard-library MCP client, versioned plan/profile schemas, ARC configuration
+  example and an independent UE 5.8 Enhanced Input C++ harness template.
+
+### Fixed
+
+- Avoid a Blueprint comment-view global variable colliding with UE 5.8 template locals
+  during unity builds; behavior is unchanged.
 
 ## [0.23.0] - 2026-09-10
 

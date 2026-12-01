@@ -1,0 +1,9 @@
+{
+  "schema": "monolith.pie.scenario.v1",
+  "steps": [
+    {"op":"key_down", "binding":"move_forward"},
+    {"op":"wait", "game_seconds":1},
+    {"op":"key_up", "binding":"move_forward"},
+    {"op":"wait", "game_seconds":0.3}
+  ]
+}

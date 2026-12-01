@@ -1,0 +1,20 @@
+{
+  "schema": "monolith.pie.profile.v1",
+  "bindings": {"move_forward":"W","jump":"SpaceBar","equip_grapple":"Five","holster":"Four","primary":"LeftMouseButton","secondary":"RightMouseButton"},
+  "open_session": {
+    "mode":"control", "sample_interval_seconds":0.1,
+    "providers":["runtime_animation","reflection"],
+    "provider_options": {
+      "runtime_animation": {"include_linked":true,"max_instances":4,"max_players":12,"max_machines":6,"bones":["pelvis","head","hand_r"]},
+      "reflection": {"probes":[
+        {"name":"movement_runtime","target":"component","component_class":"/Script/ARCCharacterPort.ARCOriginalMovementComponent","functions":[
+          {"function":"GetUnarmedPreviewStatus","json_paths":["native_movement_halted","ground_animation_result","snaphook_local_generation","snaphook_remote_generation","snaphook_authority_idle_confirmed"]},
+          {"function":"GetTargetCommittedAnimationStatus","json_paths":["source_domain","original_presentation_source_recovered","source_epoch","commit_serial","phase_serial","last_update","last_evaluation","last_accepted_motion_read"]}
+        ]},
+        {"name":"shared_animation","target":"pawn","object_property":"SharedSourceBlueprintAnimationState","properties":["bIsFiring","bIsZooming","bHasWeaponFiredShot","EquippingPhase"]},
+        {"name":"equipment","target":"component","component_class":"/Script/ARCCharacterPort.ARCItemActionDisplayComponent","properties":["Selection","DisplayStatus","SnaphookEquipStatus","bDisplayInputsPrepared"],"functions":[{"function":"IsDisplaySwitchInProgress"}]}
+      ]}
+    }
+  },
+  "notes":["Project-specific names are configuration, not dependencies of the Monolith core.","Missing fields/getters remain not_available. Equip status strings can be stale; use actual graph and committed provenance.","This profile does not assert SavedMove acceptance or recover original presentation code."]
+}

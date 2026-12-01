@@ -1,0 +1,22 @@
+{
+  "schema":"monolith.pie.profile.v1",
+  "bindings":{"move_forward":"W","jump":"SpaceBar"},
+  "open_session":{
+    "mode":"control","sample_interval_seconds":0,
+    "providers":["runtime_animation","reflection"],
+    "provider_options":{
+      "runtime_animation":{"variables":["ObservedSpeed","ObservationUpdates"],"max_instances":2,"max_players":8,"max_machines":4},
+      "reflection":{"probes":[
+        {"name":"input_owner","target":"controller","properties":["ProcessedInputBatches"]},
+        {"name":"pawn","target":"pawn","properties":["ForwardHeld","ForwardPresses","ForwardReleases","JumpPresses","InputRoute","ForbiddenGetterCalls"],"functions":[
+          {"function":"GetFixtureStatus","json_paths":["forward_held","presses","releases","jump_presses"]},
+          {"function":"IsFixtureReady"},
+          {"function":"MutatingGetterProbe"},
+          {"function":"GetterWithInput"},
+          {"function":"UnsupportedGetterType"},
+          {"function":"GetFixtureStatus"}
+        ]}
+      ]}
+    }
+  }
+}

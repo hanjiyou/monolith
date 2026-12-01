@@ -12,7 +12,7 @@
 
 namespace MonolithPIEModel
 {
-enum class EOp { KeyDown, KeyUp, Axis, MouseDelta, Wait };
+enum class EOp { KeyDown, KeyUp, Axis, MouseDelta, Wait, WaitUntil };
 
 struct FStep
 {
@@ -21,6 +21,10 @@ struct FStep
 	double Value = 0;
 	double Y = 0;
 	double Seconds = 0;
+	std::string Path, Comparison, ExpectedString;
+	int ValueType = 0; // 0 bool, 1 number, 2 string; exists has no expected value.
+	double ExpectedNumber = 0;
+	bool ExpectedBool = false;
 };
 
 /** At most one authored step per advancing target-world tick. A wait consumes real world advancement. */
@@ -31,14 +35,22 @@ public:
 	{
 		Steps = std::move(InSteps);
 		Index = 0;
-		HasTime = Waiting = false;
+		HasTime = Waiting = TimedOut = false;
 	}
-	std::optional<FStep> Advance(double WorldTime)
+	const FStep* Current() const { return Complete() ? nullptr : &Steps[Index]; }
+	std::optional<FStep> Advance(double WorldTime, bool ConditionMet = false)
 	{
 		if (!std::isfinite(WorldTime) || (HasTime && WorldTime <= LastTime) || Complete()) return {};
 		HasTime = true;
 		LastTime = WorldTime;
 		const FStep& Step = Steps[Index];
+		if (Step.Op == EOp::WaitUntil)
+		{
+			if (ConditionMet) { FStep Satisfied = Step; ++Index; Waiting = false; return Satisfied; }
+			if (!Waiting) { Waiting = true; Until = WorldTime + Step.Seconds; }
+			else if (WorldTime >= Until) TimedOut = true;
+			return {};
+		}
 		if (Step.Op == EOp::Wait)
 		{
 			if (!Waiting) { Waiting = true; Until = WorldTime + Step.Seconds; }
@@ -49,12 +61,13 @@ public:
 		return Step;
 	}
 	bool Complete() const { return Index >= Steps.size(); }
+	bool FailedCondition() const { return TimedOut; }
 	std::size_t StepIndex() const { return Index; }
 private:
 	std::vector<FStep> Steps;
 	std::size_t Index = 0;
 	double LastTime = 0, Until = 0;
-	bool HasTime = false, Waiting = false;
+	bool HasTime = false, Waiting = false, TimedOut = false;
 };
 
 template<typename T> class TRing

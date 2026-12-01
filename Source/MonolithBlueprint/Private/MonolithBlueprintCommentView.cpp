@@ -170,13 +170,13 @@ int32 FMonolithCommentBubbleView::GetMaskedViewCount() const
 
 namespace
 {
-TUniquePtr<FMonolithCommentBubbleView> View;
+TUniquePtr<FMonolithCommentBubbleView> GCommentBubbleView;
 TUniquePtr<FAutoConsoleCommand> ConsoleCommand;
 FTSTicker::FDelegateHandle RefreshTicker;
 
 void SyncTicker()
 {
-    if (!View || !View->IsHidden())
+    if (!GCommentBubbleView || !GCommentBubbleView->IsHidden())
     {
         if (RefreshTicker.IsValid()) FTSTicker::GetCoreTicker().RemoveTicker(RefreshTicker);
         RefreshTicker.Reset();
@@ -184,8 +184,8 @@ void SyncTicker()
     else if (!RefreshTicker.IsValid())
         RefreshTicker=FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([](float)
         {
-            if (!View || !View->IsHidden()) return false;
-            View->RefreshOpenWindows();
+            if (!GCommentBubbleView || !GCommentBubbleView->IsHidden()) return false;
+            GCommentBubbleView->RefreshOpenWindows();
             return true;
         }), .25f);
 }
@@ -194,7 +194,7 @@ void SyncTicker()
 FMonolithActionResult FMonolithBlueprintCommentView::Handle(const TSharedPtr<FJsonObject>& Params)
 {
     if (!IsInGameThread()) return FMonolithActionResult::Error(TEXT("Comment views must run on the game thread."));
-    if (!View) return FMonolithActionResult::Error(TEXT("Comment view controller is unavailable."));
+    if (!GCommentBubbleView) return FMonolithActionResult::Error(TEXT("Comment view controller is unavailable."));
     FString Mode=TEXT("status"), Prefix;
     Params->TryGetStringField(TEXT("mode"),Mode);
     Params->TryGetStringField(TEXT("text_prefix"),Prefix);
@@ -206,17 +206,17 @@ FMonolithActionResult FMonolithBlueprintCommentView::Handle(const TSharedPtr<FJs
     if (Mode!=TEXT("status"))
     {
         if (!FSlateApplication::IsInitialized()) return FMonolithActionResult::Error(TEXT("Interactive Slate editor is required."));
-        const bool Hidden=Mode==TEXT("hide") || (Mode==TEXT("toggle") && !View->IsHidden());
-        View->SetHidden(Hidden,Prefix);
-        View->RefreshOpenWindows();
+        const bool Hidden=Mode==TEXT("hide") || (Mode==TEXT("toggle") && !GCommentBubbleView->IsHidden());
+        GCommentBubbleView->SetHidden(Hidden,Prefix);
+        GCommentBubbleView->RefreshOpenWindows();
         SyncTicker();
     }
     auto Result=MakeShared<FJsonObject>();
-    Result->SetBoolField(TEXT("hidden"),View->IsHidden());
-    Result->SetStringField(TEXT("text_prefix"),View->GetTextPrefix());
+    Result->SetBoolField(TEXT("hidden"),GCommentBubbleView->IsHidden());
+    Result->SetStringField(TEXT("text_prefix"),GCommentBubbleView->GetTextPrefix());
     Result->SetStringField(TEXT("scope"),TEXT("editor_session_open_graph_views"));
-    Result->SetNumberField(TEXT("masked_views"),View->GetMaskedViewCount());
-    Result->SetNumberField(TEXT("panels_seen_last_scan"),View->GetLastPanelCount());
+    Result->SetNumberField(TEXT("masked_views"),GCommentBubbleView->GetMaskedViewCount());
+    Result->SetNumberField(TEXT("panels_seen_last_scan"),GCommentBubbleView->GetLastPanelCount());
     Result->SetBoolField(TEXT("writes_asset_data"),false);
     Result->SetBoolField(TEXT("changes_node_comment_or_flags"),false);
     return FMonolithActionResult::Success(Result);
@@ -224,7 +224,7 @@ FMonolithActionResult FMonolithBlueprintCommentView::Handle(const TSharedPtr<FJs
 
 void FMonolithBlueprintCommentView::Startup(FMonolithToolRegistry& Registry)
 {
-    View=MakeUnique<FMonolithCommentBubbleView>();
+    GCommentBubbleView=MakeUnique<FMonolithCommentBubbleView>();
     Registry.RegisterAction(TEXT("blueprint"),TEXT("comment_bubbles"),
         TEXT("View-only hide/show/toggle of node comment bubbles across open graph editors. "
              "No asset loading, node flag edits, dirty packages, compilation or saves. "
@@ -257,5 +257,5 @@ void FMonolithBlueprintCommentView::Shutdown()
     if (RefreshTicker.IsValid()) FTSTicker::GetCoreTicker().RemoveTicker(RefreshTicker);
     RefreshTicker.Reset();
     ConsoleCommand.Reset();
-    View.Reset(); // Restores original widgets without asset writes.
+    GCommentBubbleView.Reset(); // Restores original widgets without asset writes.
 }

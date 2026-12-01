@@ -1,0 +1,9 @@
+{
+  "schema": "monolith.pie.profile.v1",
+  "bindings": {"move_forward":"W", "jump":"SpaceBar"},
+  "open_session": {
+    "sample_interval_seconds": 0.033333333333,
+    "providers": ["runtime_animation"],
+    "provider_options": {"runtime_animation":{"max_instances":4,"max_players":16,"max_machines":8}}
+  }
+}

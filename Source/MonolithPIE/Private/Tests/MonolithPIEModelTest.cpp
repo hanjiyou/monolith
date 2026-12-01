@@ -24,6 +24,13 @@ void CheckModel()
 	Plan.Start({{EOp::Wait, "", 0, 0, 0}, {EOp::KeyDown, "SpaceBar"}});
 	Require(!Plan.Advance(0) && !Plan.Advance(0.1), "zero wait crosses world steps");
 	Require(Plan.Advance(0.2).has_value(), "next step after zero wait");
+	FStep Until; Until.Op = EOp::WaitUntil; Until.Seconds = 0.5;
+	Plan.Start({Until, {EOp::KeyUp, "W"}});
+	Require(!Plan.Advance(20.0, false) && !Plan.FailedCondition(), "unknown observation keeps waiting");
+	Require(Plan.Advance(20.2, true)->Op == EOp::WaitUntil && Plan.StepIndex() == 1, "condition has an explicit satisfaction receipt");
+	Require(Plan.Advance(20.3)->Op == EOp::KeyUp, "condition completion does not consume next input in the same tick");
+	Plan.Start({Until}); Plan.Advance(30.0, false); Plan.Advance(30.6, false);
+	Require(Plan.FailedCondition() && !Plan.Complete(), "condition timeout is failure, never successful completion");
 	TRing<int> Ring(3);
 	for (int I = 1; I <= 5; ++I) Ring.Append(I);
 	auto Page = Ring.Read(0, 2);

@@ -1,4 +1,5 @@
 #include "MonolithAnimationModule.h"
+#include "MonolithPIEAnimationProvider.h"
 #include "MonolithJsonUtils.h"
 #include "MonolithAnimationActions.h"
 #include "MonolithAnimationRuntimeActions.h"
@@ -21,6 +22,7 @@
 
 void FMonolithAnimationModule::StartupModule()
 {
+	MonolithPIEAnimationProvider::Register();
 	FMonolithAnimationActions::RegisterActions(FMonolithToolRegistry::Get());
 	FMonolithAnimationRuntimeActions::RegisterActions(FMonolithToolRegistry::Get());
 	FMonolithPoseSearchActions::RegisterActions(FMonolithToolRegistry::Get());
@@ -46,6 +48,7 @@ void FMonolithAnimationModule::StartupModule()
 
 void FMonolithAnimationModule::ShutdownModule()
 {
+	MonolithPIEAnimationProvider::Unregister();
 	FMonolithAnimationBulkFillAdapter::Unregister();
 	FMonolithToolRegistry::Get().UnregisterNamespace(TEXT("animation"));
 	FMonolithToolRegistry::Get().UnregisterNamespace(TEXT("chooser"));

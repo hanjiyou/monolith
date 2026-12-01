@@ -44,7 +44,47 @@ until the writer finishes, then close; a close response with `closed: false` nee
 later retry. Preserve `evidence_directory` (manifest/events/frames/summary). The disk
 summary is queued before flush, so the final poll is the writer's completion receipt.
 
-Current built-in animation fields identify Mesh/AnimInstance only. A custom provider
-must expose actual parameters/state/player coverage and its own freshness. Server
+`bindings` can map semantic names to FKeys; steps use `binding` instead of `key`.
+`wait_until` evaluates a JSON pointer into the last sampled frame. For example:
+
+```json
+{"op":"wait_until","path":"/endpoints/0/velocity/x","compare":"gt","value":100,"timeout_game_seconds":5}
+```
+
+Comparisons are eq/gt/gte/lt/lte/exists; only eq accepts bool/string values. Missing/null
+or wrong-typed data keeps waiting; timeout is failure. Satisfaction records the source
+sequence. Sample cadence limits responsiveness; neither waiting nor exists proves freshness.
+
+`open_session.providers` can select `runtime_animation` and `reflection` when listed
+in the loaded capabilities. `provider_options` is keyed by selected provider name.
+
+```json
+{
+  "providers":["runtime_animation","reflection"],
+  "provider_options":{
+    "runtime_animation":{"variables":["Speed"],"bones":["hand_r"],"max_players":16},
+    "reflection":{"probes":[{"name":"runtime","target":"pawn","properties":["bReady"],"functions":[{"function":"GetStatus","json_paths":["phase","source_frame"]}]}]}
+  }
+}
+```
+
+Animation reads actual main/linked/post-process instances, the current active montage,
+positive-weight asset-player caches and state-machine caches. Native classes may lack
+AnimClassInterface. Defaults: <=8 meshes, 4 instances/mesh, 16 players and 8 machines;
+node scanning is bounded to 4096. Variables <=32, bones/sockets <=16 each. Limits and
+truncation are explicit. `component_name` narrows to an exact mesh name. Parallel-running
+instances are skipped. No evaluation is forced: freshness is latest completed cache,
+not verified current-frame pose. These caches do not expose every kind of anim node.
+
+Reflection probes select pawn/controller or a unique component by exact name/class,
+optionally one `object_property`, and explicit dotted struct fields. Integers preserve
+precision as strings. Getters require declared Const/BlueprintPure, no input/out params,
+single bool/string return. String returns require selected JSON paths; the getter's
+declaration and freshness are project contracts, not guarantees from reflection.
+Configuration uses names/paths, so project classes never become core C++ dependencies.
+For detailed custom receipts use a modular provider with a versioned schema instead.
+
+Basic animation fields still identify Mesh/AnimInstance only. Providers
+must expose actual parameters/state/player coverage and their own freshness. Server
 observation is limited to explicitly selected objects in this Editor process; no
 automatic SavedMove/transport acceptance verification is built in.

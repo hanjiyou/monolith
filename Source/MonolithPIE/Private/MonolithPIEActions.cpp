@@ -3,6 +3,7 @@
 #include "MonolithPIEObservationProvider.h"
 #include "MonolithPIEService.h"
 #include "MonolithPIEWriter.h"
+#include "MonolithPIEReflectionProvider.h"
 #include "MonolithParamSchema.h"
 
 #include "Components/SkeletalMeshComponent.h"
@@ -27,6 +28,7 @@
 #include "Misc/Guid.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
 #include "Runtime/Launch/Resources/Version.h"
 #include "Serialization/JsonSerializer.h"
 
@@ -110,6 +112,8 @@ struct FSession
 	FTarget Primary;
 	TArray<FTarget> Observers;
 	TArray<FString> Providers;
+	TSharedPtr<FJsonObject> ProviderOptions;
+	TSharedPtr<FJsonObject> LastFrame;
 	bool Control = false, CompleteAfterPost = false;
 	double OpenWall = 0, WallLimit = 60, GameStart = 0, ObserveDuration = 5, LastWorldTime = 0, LastPostTime = -1, LastSampleTime = -1, SampleInterval = 1.0 / 30.0;
 	uint64 WorldSteps = 0, Samples = 0, WriterDropped = 0;
@@ -136,7 +140,20 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 	{
 		Error = TEXT("steps must contain 1..256 typed steps"); return false;
 	}
-	TSet<FString> Down;
+	TMap<FString, FString> Bindings;
+	if (Params->HasField(TEXT("bindings")))
+	{
+		const TSharedPtr<FJsonObject>* Profile = nullptr;
+		if (!Params->TryGetObjectField(TEXT("bindings"), Profile) || (*Profile)->Values.Num() > 64) { Error = TEXT("bindings must be an object with up to 64 key bindings"); return false; }
+		for (const auto& Entry : (*Profile)->Values)
+		{
+			const FString Symbol(*Entry.Key); FString KeyName;
+			if (Symbol.IsEmpty() || Symbol.Len() > 64 || Entry.Value->Type != EJson::String || !Entry.Value->TryGetString(KeyName) || KeyName.Len() > 64 || !FKey(*KeyName).IsValid())
+				{ Error = TEXT("invalid symbolic key binding"); return false; }
+			Bindings.Add(Symbol, KeyName);
+		}
+	}
+	TSet<FKey> Down;
 	for (const auto& Value : *Values)
 	{
 		if (!Value.IsValid() || Value->Type != EJson::Object) { Error = TEXT("each step must be an object"); return false; }
@@ -152,6 +169,25 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 				{ Error = TEXT("wait requires finite game_seconds in [0,60]"); return false; }
 			Step.Op = EOp::Wait;
 		}
+		else if (Op == TEXT("wait_until"))
+		{
+			Allowed.Append({TEXT("path"), TEXT("compare"), TEXT("value"), TEXT("timeout_game_seconds")});
+			FString Path, Comparison;
+			if (!String(Json, TEXT("path"), Path) || !Path.StartsWith(TEXT("/")) || !String(Json, TEXT("compare"), Comparison) ||
+				!Number(Json, TEXT("timeout_game_seconds"), 5, 0.001, 60, Step.Seconds) ||
+				!TSet<FString>{TEXT("eq"),TEXT("gt"),TEXT("gte"),TEXT("lt"),TEXT("lte"),TEXT("exists")}.Contains(Comparison))
+				{ Error = TEXT("wait_until requires JSON pointer path, comparison and bounded game timeout"); return false; }
+			Step.Op = EOp::WaitUntil; Step.Path = TCHAR_TO_UTF8(*Path); Step.Comparison = TCHAR_TO_UTF8(*Comparison);
+			if (Comparison != TEXT("exists"))
+			{
+				const auto Expected = Json->TryGetField(TEXT("value"));
+				if (!Expected) { Error = TEXT("wait_until requires value"); return false; }
+				if (Expected->Type == EJson::Boolean && Comparison == TEXT("eq")) { Step.ValueType = 0; Step.ExpectedBool = Expected->AsBool(); }
+				else if (Expected->Type == EJson::Number && FMath::IsFinite(Expected->AsNumber())) { Step.ValueType = 1; Step.ExpectedNumber = Expected->AsNumber(); }
+				else if (Expected->Type == EJson::String && Comparison == TEXT("eq") && Expected->AsString().Len() <= 256) { Step.ValueType = 2; Step.ExpectedString = TCHAR_TO_UTF8(*Expected->AsString()); }
+				else { Error = TEXT("wait_until value must match a supported scalar comparison"); return false; }
+			}
+		}
 		else if (Op == TEXT("mouse_delta"))
 		{
 			Allowed.Append({TEXT("x"), TEXT("y")});
@@ -162,7 +198,14 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 		else if (Op == TEXT("key_down") || Op == TEXT("key_up") || Op == TEXT("tap") || Op == TEXT("set_axis"))
 		{
 			Allowed.Add(TEXT("key"));
-			if (!String(Json, TEXT("key"), Name) || Name.Len() > 64) { Error = TEXT("step requires a bounded FKey name"); return false; }
+			Allowed.Add(TEXT("binding"));
+			if (Json->HasField(TEXT("binding")))
+			{
+				FString Symbol;
+				if (Json->HasField(TEXT("key")) || !String(Json, TEXT("binding"), Symbol) || !Bindings.Contains(Symbol)) { Error = TEXT("binding must resolve exactly and cannot be combined with key"); return false; }
+				Name = Bindings[Symbol];
+			}
+			else if (!String(Json, TEXT("key"), Name) || Name.Len() > 64) { Error = TEXT("step requires a bounded FKey name"); return false; }
 			const FKey Key(*Name);
 			if (!Key.IsValid() || Key.IsDeprecated() || Key.IsTouch() || Key.IsGesture()) { Error = TEXT("unsupported or invalid FKey"); return false; }
 			Step.Key = TCHAR_TO_UTF8(*Name);
@@ -178,12 +221,12 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 				if (!Key.IsDigital()) { Error = TEXT("digital steps require a digital FKey"); return false; }
 				if (Op == TEXT("key_up"))
 				{
-					if (!Down.Contains(Name)) { Error = TEXT("key_up may release only a key pressed by this plan"); return false; }
-					Down.Remove(Name); Step.Op = EOp::KeyUp;
+					if (!Down.Contains(Key)) { Error = TEXT("key_up may release only a key pressed by this plan"); return false; }
+					Down.Remove(Key); Step.Op = EOp::KeyUp;
 				}
 				else
 				{
-					if (Down.Contains(Name)) { Error = TEXT("key already held in this plan"); return false; }
+					if (Down.Contains(Key)) { Error = TEXT("key already held in this plan"); return false; }
 					Step.Op = EOp::KeyDown;
 					if (Op == TEXT("tap"))
 					{
@@ -192,11 +235,11 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 						if (!Number(Json, TEXT("hold_game_seconds"), 0.05, 0.001, 30, Hold)) { Error = TEXT("tap hold_game_seconds must be in [0.001,30]"); return false; }
 						Steps.push_back(Step); Steps.push_back({EOp::Wait, "", 0, 0, Hold}); Step.Op = EOp::KeyUp;
 					}
-					else Down.Add(Name);
+					else Down.Add(Key);
 				}
 			}
 		}
-		else { Error = TEXT("unknown step op; supported: key_down, key_up, tap, set_axis, mouse_delta, wait"); return false; }
+		else { Error = TEXT("unknown step op; supported: key_down, key_up, tap, set_axis, mouse_delta, wait, wait_until"); return false; }
 		for (const auto& Field : Json->Values)
 		{
 			const FString FieldName(*Field.Key); // Shared-string keys in UE 5.8, FString keys in 5.7.
@@ -207,6 +250,36 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 	return true;
 }
 
+bool Condition(const TSharedPtr<FJsonObject>& Frame, const FStep& Step)
+{
+	if (!Frame) return false;
+	FString Path(UTF8_TO_TCHAR(Step.Path.c_str())); TArray<FString> Parts; Path.ParseIntoArray(Parts, TEXT("/"), false);
+	TSharedPtr<FJsonValue> Value = MakeShared<FJsonValueObject>(Frame);
+	if (Parts.Num() > 17) return false;
+	for (int32 I = 1; I < Parts.Num(); ++I)
+	{
+		const FString Part = Parts[I].Replace(TEXT("~1"), TEXT("/")).Replace(TEXT("~0"), TEXT("~"));
+		if (Value->Type == EJson::Object) Value = Value->AsObject()->TryGetField(Part);
+		else if (Value->Type == EJson::Array && !Part.IsEmpty() && Part.IsNumeric())
+		{
+			const int32 Index = FCString::Atoi(*Part); const auto& Values = Value->AsArray();
+			Value = Values.IsValidIndex(Index) ? Values[Index] : nullptr;
+		}
+		else return false;
+		if (!Value) return false;
+	}
+	if (Step.Comparison == "exists") return Value->Type != EJson::Null;
+	if (Step.ValueType == 0) return Value->Type == EJson::Boolean && Value->AsBool() == Step.ExpectedBool;
+	if (Step.ValueType == 2) return Value->Type == EJson::String && Value->AsString() == UTF8_TO_TCHAR(Step.ExpectedString.c_str());
+	if (Value->Type != EJson::Number || !FMath::IsFinite(Value->AsNumber())) return false;
+	const double Number = Value->AsNumber();
+	if (Step.Comparison == "eq") return Number == Step.ExpectedNumber;
+	if (Step.Comparison == "gt") return Number > Step.ExpectedNumber;
+	if (Step.Comparison == "gte") return Number >= Step.ExpectedNumber;
+	if (Step.Comparison == "lt") return Number < Step.ExpectedNumber;
+	return Number <= Step.ExpectedNumber;
+}
+
 class FManager
 {
 public:
@@ -214,9 +287,11 @@ public:
 	TMap<FString, TSharedPtr<FSession>> Sessions;
 	FDelegateHandle PreTick, PostTick, EndPIE;
 	FTSTicker::FDelegateHandle Watchdog;
+	FMonolithPIEReflectionProvider ReflectionProvider;
 
 	void Start()
 	{
+		IModularFeatures::Get().RegisterModularFeature(IMonolithPIEObservationProvider::FeatureName(), &ReflectionProvider);
 		PreTick = FWorldDelegates::OnWorldPreActorTick.AddRaw(this, &FManager::BeforeWorld);
 		PostTick = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FManager::AfterWorld);
 		EndPIE = FEditorDelegates::PrePIEEnded.AddLambda([this](bool)
@@ -246,6 +321,7 @@ public:
 		for (auto& Entry : Sessions) Finish(*Entry.Value, TEXT("cancelled"), TEXT("module_shutdown"));
 		// Writers drain their value-only queues before the DLL is unloaded.
 		Sessions.Empty();
+		IModularFeatures::Get().UnregisterModularFeature(IMonolithPIEObservationProvider::FeatureName(), &ReflectionProvider);
 	}
 	bool AnyActive(bool ControlOnly = false) const
 	{
@@ -390,7 +466,12 @@ public:
 			else
 			{
 				FMonolithPIEObservationContext Context{World, T.Controller.Get(), Pawn, GFrameCounter, World->GetTimeSeconds(), Out->GetStringField(TEXT("read_phase"))};
+				const TSharedPtr<FJsonObject>* Options = nullptr;
+				if (S.ProviderOptions->TryGetObjectField(Name, Options)) Context.Options = *Options;
+				else Context.Options = Object();
+				const double Started = FPlatformTime::Seconds();
 				const auto Data = Matches[0]->Observe(Context);
+				Row->SetNumberField(TEXT("sampling_duration_ms"), (FPlatformTime::Seconds() - Started) * 1000.0);
 				Row->SetStringField(TEXT("schema"), Matches[0]->GetSchemaVersion());
 				Row->SetStringField(TEXT("status"), Data.IsValid() ? TEXT("provider_result") : TEXT("not_available"));
 				if (Data.IsValid()) Row->SetObjectField(TEXT("data"), Data);
@@ -413,7 +494,10 @@ public:
 			if (Now <= S.LastWorldTime) continue;
 			S.LastWorldTime = Now; ++S.WorldSteps;
 			if (!S.Control || S.State != TEXT("running")) continue;
-			const auto Step = S.Schedule.Advance(Now);
+			const FStep* Current = S.Schedule.Current();
+			const bool Met = Current && Current->Op == EOp::WaitUntil && Condition(S.LastFrame, *Current);
+			const auto Step = S.Schedule.Advance(Now, Met);
+			if (S.Schedule.FailedCondition()) { Finish(S, TEXT("failed"), TEXT("wait_until_game_timeout")); continue; }
 			if (Step)
 			{
 				const FKey Key(UTF8_TO_TCHAR(Step->Key.c_str()));
@@ -432,6 +516,13 @@ public:
 				{
 					Send(S, EKeys::MouseX, IE_Axis, Step->Value, Delta, TEXT("world_pre_actor_tick"));
 					Send(S, EKeys::MouseY, IE_Axis, Step->Y, Delta, TEXT("world_pre_actor_tick"));
+				}
+				else if (Step->Op == EOp::WaitUntil)
+				{
+					auto Receipt = Object(); Receipt->SetStringField(TEXT("path"), UTF8_TO_TCHAR(Step->Path.c_str()));
+					Receipt->SetStringField(TEXT("status"), TEXT("satisfied_by_last_sample"));
+					Receipt->SetNumberField(TEXT("source_sequence"), S.LastFrame->GetNumberField(TEXT("sequence")));
+					Record(S, TEXT("condition"), Receipt);
 				}
 			}
 			if (!S.Active()) continue;
@@ -458,16 +549,18 @@ public:
 			if (S.LastSampleTime < 0 || Now - S.LastSampleTime >= S.SampleInterval || S.CompleteAfterPost)
 			{
 				auto Row = Object(); TArray<TSharedPtr<FJsonValue>> Endpoints;
+				const double Started = FPlatformTime::Seconds();
 				Endpoints.Add(MakeShared<FJsonValueObject>(Snapshot(S.Primary, S)));
 				for (const auto& Target : S.Observers) Endpoints.Add(MakeShared<FJsonValueObject>(Snapshot(Target, S)));
 				Row->SetArrayField(TEXT("endpoints"), Endpoints);
+				Row->SetNumberField(TEXT("sampling_duration_ms"), (FPlatformTime::Seconds() - Started) * 1000.0);
 				Row->SetStringField(TEXT("cross_endpoint_pairing"), TEXT("explicit_selection_not_transport_verified"));
 				if (S.Control)
 				{
 					auto Keys = Object(); for (const auto& Key : S.HeldKeys) Keys->SetBoolField(Key.ToString(), S.Primary.Controller->IsInputKeyDown(Key));
 					Row->SetObjectField(TEXT("owned_key_states"), Keys);
 				}
-				Record(S, TEXT("frame"), Row); S.LastSampleTime = Now; ++S.Samples;
+				Record(S, TEXT("frame"), Row); S.LastFrame = Row; S.LastSampleTime = Now; ++S.Samples;
 			}
 			if (S.Samples >= 10000) Finish(S, TEXT("failed"), TEXT("sample_limit_reached"));
 			else if (S.CompleteAfterPost) Finish(S, TEXT("complete"), TEXT("steps_dispatched_final_post_actor_sample_taken"));
@@ -504,7 +597,10 @@ FMonolithActionResult FMonolithPIEActions::Capabilities(const TSharedPtr<FJsonOb
 	Out->SetStringField(TEXT("scenario_schema"), ScenarioSchema);
 	Out->SetNumberField(TEXT("process_id"), FPlatformProcess::GetCurrentProcessId());
 	Out->SetStringField(TEXT("engine_version"), FEngineVersion::Current().ToString());
-	Out->SetArrayField(TEXT("available"), Strings({TEXT("attached_PIE_sessions"), TEXT("controller_key"), TEXT("mouse_delta"), TEXT("axis_1d"), TEXT("actor_movement"), TEXT("animation_identity_only"), TEXT("explicit_same_process_observation_targets"), TEXT("modular_observation_providers"), TEXT("bounded_cursor_ring"), TEXT("async_JSONL_writer")}));
+	Out->SetStringField(TEXT("implementation_version"), TEXT("0.2.0"));
+	Out->SetStringField(TEXT("project_file"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
+	Out->SetStringField(TEXT("module_file"), FModuleManager::Get().GetModuleFilename(TEXT("MonolithPIE")));
+	Out->SetArrayField(TEXT("available"), Strings({TEXT("attached_PIE_sessions"), TEXT("controller_key"), TEXT("semantic_key_bindings"), TEXT("observation_condition_waits"), TEXT("provider_options"), TEXT("mouse_delta"), TEXT("axis_1d"), TEXT("actor_movement"), TEXT("animation_identity_only"), TEXT("explicit_same_process_observation_targets"), TEXT("modular_observation_providers"), TEXT("bounded_cursor_ring"), TEXT("async_JSONL_writer")}));
 	Out->SetArrayField(TEXT("not_available"), Strings({TEXT("managed_action_injection"), TEXT("automatic_authority_pairing"), TEXT("SavedMove_receipts"), TEXT("full_animation_graph"), TEXT("input_processing_receipts"), TEXT("PIE_start_stop_ownership"), TEXT("separate_process_observation")}));
 	TArray<TSharedPtr<FJsonValue>> Names;
 	for (auto* Provider : IModularFeatures::Get().GetModularFeatureImplementations<IMonolithPIEObservationProvider>(IMonolithPIEObservationProvider::FeatureName()))
@@ -570,6 +666,24 @@ FMonolithActionResult FMonolithPIEActions::Open(const TSharedPtr<FJsonObject>& P
 		!Number(Params, TEXT("observe_game_seconds"), 5, 0.001, 120, Duration))
 		return Invalid(TEXT("invalid target/mode/observer/provider list or timing bounds"));
 	if (!CanCall()) return FMonolithActionResult::Error(TEXT("game_thread_required"));
+	TSharedPtr<FJsonObject> ProviderOptions = Object();
+	if (Params->HasField(TEXT("provider_options")))
+	{
+		const TSharedPtr<FJsonObject>* Options = nullptr;
+		if (!Params->TryGetObjectField(TEXT("provider_options"), Options) || Encode(*Options).Len() > 16384) return Invalid(TEXT("provider_options must be a bounded object"));
+		ProviderOptions = *Options;
+		for (const auto& Entry : ProviderOptions->Values)
+			if (!Providers.Contains(FString(*Entry.Key)) || Entry.Value->Type != EJson::Object) return Invalid(TEXT("provider_options names must be requested providers and values must be objects"));
+	}
+	const auto Registered = IModularFeatures::Get().GetModularFeatureImplementations<IMonolithPIEObservationProvider>(IMonolithPIEObservationProvider::FeatureName());
+	for (const auto& Name : Providers)
+	{
+		TArray<IMonolithPIEObservationProvider*> Matches;
+		for (auto* Provider : Registered) if (Provider->GetProviderName().ToString() == Name) Matches.Add(Provider);
+		if (Matches.Num() != 1) return Invalid(TEXT("requested provider missing or ambiguous: ") + Name);
+		const TSharedPtr<FJsonObject>* Options = nullptr; FString Error;
+		if (!Matches[0]->ValidateOptions(ProviderOptions->TryGetObjectField(Name, Options) ? *Options : Object(), Error)) return Invalid(Name + TEXT(": ") + Error);
+	}
 	if (GPIEManager->Sessions.Num() >= MaxSessions) return FMonolithActionResult::Error(TEXT("retained_session_limit; close finished sessions"));
 	int32 Active = 0;
 	for (const auto& Entry : GPIEManager->Sessions) if (Entry.Value->Active()) ++Active;
@@ -582,7 +696,7 @@ FMonolithActionResult FMonolithPIEActions::Open(const TSharedPtr<FJsonObject>& P
 		if (Entry.Value->Active() && Entry.Value->Control && Mode == TEXT("control") && Entry.Value->Primary.Controller == Target->Controller)
 			return FMonolithActionResult::Error(TEXT("controller_input_lease_busy"));
 	auto S = MakeShared<FSession>(); S->Id = FGuid::NewGuid().ToString(EGuidFormats::Digits); S->Token = FGuid::NewGuid().ToString(EGuidFormats::Digits);
-	S->Primary = *Target; S->Control = Mode == TEXT("control"); S->Providers = Providers;
+	S->Primary = *Target; S->Control = Mode == TEXT("control"); S->Providers = Providers; S->ProviderOptions = ProviderOptions;
 	for (const auto& Id : ObserverIds)
 	{
 		const auto* Other = GPIEManager->Targets.Find(Id);
@@ -599,11 +713,20 @@ FMonolithActionResult FMonolithPIEActions::Open(const TSharedPtr<FJsonObject>& P
 	GPIEManager->Sessions.Add(S->Id, S);
 	auto Manifest = GPIEManager->Describe(*S); Manifest->SetStringField(TEXT("engine_version"), FEngineVersion::Current().ToString());
 	Manifest->SetStringField(TEXT("project_file"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
+	Manifest->SetStringField(TEXT("implementation_version"), TEXT("0.2.0"));
+	Manifest->SetStringField(TEXT("module_file"), FModuleManager::Get().GetModuleFilename(TEXT("MonolithPIE")));
+	Manifest->SetNumberField(TEXT("sample_interval_seconds"), S->SampleInterval);
+	Manifest->SetNumberField(TEXT("wall_timeout_seconds"), S->WallLimit);
+	Manifest->SetNumberField(TEXT("observe_game_seconds"), S->ObserveDuration);
 	Manifest->SetStringField(TEXT("input_contract"), S->Control ? TEXT("controller_key") : TEXT("none"));
 	TArray<TSharedPtr<FJsonValue>> ManifestTargets;
 	ManifestTargets.Add(MakeShared<FJsonValueObject>(S->Primary.Identity));
 	for (const auto& Observer : S->Observers) ManifestTargets.Add(MakeShared<FJsonValueObject>(Observer.Identity));
 	Manifest->SetArrayField(TEXT("observation_targets"), ManifestTargets);
+	TArray<TSharedPtr<FJsonValue>> ManifestProviders;
+	for (const auto& Provider : S->Providers) ManifestProviders.Add(MakeShared<FJsonValueString>(Provider));
+	Manifest->SetArrayField(TEXT("providers"), ManifestProviders);
+	Manifest->SetObjectField(TEXT("provider_options"), S->ProviderOptions);
 	if (!S->Writer->Enqueue(TEXT("manifest.json"), Encode(Manifest) + TEXT("\n")))
 		GPIEManager->Finish(*S, TEXT("failed"), TEXT("manifest_enqueue_failed"));
 	GPIEManager->Record(*S, TEXT("lifecycle"), GPIEManager->Describe(*S));
@@ -627,6 +750,8 @@ FMonolithActionResult FMonolithPIEActions::Run(const TSharedPtr<FJsonObject>& Pa
 	const TArray<TSharedPtr<FJsonValue>>* AuthoredSteps = nullptr;
 	Params->TryGetArrayField(TEXT("steps"), AuthoredSteps);
 	Plan->SetArrayField(TEXT("steps"), *AuthoredSteps);
+	const TSharedPtr<FJsonObject>* Bindings = nullptr;
+	if (Params->TryGetObjectField(TEXT("bindings"), Bindings)) Plan->SetObjectField(TEXT("bindings"), *Bindings);
 	GPIEManager->Record(*S, TEXT("plan"), Plan);
 	return FMonolithActionResult::Success(GPIEManager->Describe(*S));
 }
@@ -677,12 +802,13 @@ void FMonolithPIEActions::Startup()
 		.Optional(TEXT("mode"), TEXT("string"), TEXT("observe (default) or control."), TEXT("observe"))
 		.Optional(TEXT("observation_target_ids"), TEXT("array"), TEXT("Up to 8 exact additional handles, e.g. an explicitly identified same-process Authority; not an automatic pair."))
 		.Optional(TEXT("providers"), TEXT("array"), TEXT("Up to 8 provider names; opt-in, no custom provider is sampled by default."))
+		.Optional(TEXT("provider_options"), TEXT("object"), TEXT("Provider-name keyed configuration, at most 16Ki TCHARs; validated before attachment."))
 		.Optional(TEXT("wall_timeout_seconds"), TEXT("number"), TEXT("1..600; expires even if the game is paused."), TEXT("60"))
 		.Optional(TEXT("sample_interval_seconds"), TEXT("number"), TEXT("Game-time sampling interval 0..10; 0 means each advancing world tick."), TEXT("0.033333333333"))
 		.Optional(TEXT("observe_game_seconds"), TEXT("number"), TEXT("Observe-mode game duration, 0.001..120."), TEXT("5")).Build());
 	auto OwnerSchema = [] { return FParamSchemaBuilder().Required(TEXT("session_id"), TEXT("string"), TEXT("Session returned by open_session.")).Required(TEXT("control_token"), TEXT("string"), TEXT("Owner token returned at creation.")); };
-	R.RegisterAction(TEXT("pie"), TEXT("run_steps"), TEXT("Queue a fully validated controller_key scenario; return immediately. One step per advancing target-world tick; waits use game seconds, not tool waits. This does not prove input consumption or business success. Supported ops: key_down/key_up/tap/set_axis/mouse_delta/wait."), FMonolithActionHandler::CreateStatic(&Run),
-		OwnerSchema().Required(TEXT("schema"), TEXT("string"), TEXT("monolith.pie.scenario.v1")).Required(TEXT("steps"), TEXT("array"), TEXT("1..256 typed steps; see SPEC_MonolithPIE.md.")).Build());
+	R.RegisterAction(TEXT("pie"), TEXT("run_steps"), TEXT("Queue a fully validated controller_key scenario; return immediately. One step per advancing target-world tick; waits use game seconds, not tool waits. This does not prove input consumption or business success. Supported ops: key_down/key_up/tap/set_axis/mouse_delta/wait/wait_until."), FMonolithActionHandler::CreateStatic(&Run),
+		OwnerSchema().Required(TEXT("schema"), TEXT("string"), TEXT("monolith.pie.scenario.v1")).Required(TEXT("steps"), TEXT("array"), TEXT("1..256 typed steps; see SPEC_MonolithPIE.md.")).Optional(TEXT("bindings"), TEXT("object"), TEXT("Up to 64 semantic names mapped to FKey names; use binding instead of key in a step.")).Build());
 	R.RegisterAction(TEXT("pie"), TEXT("poll_session"), TEXT("Read a bounded evidence cursor page and current cleanup/writer status. Poll does not advance the game or produce samples. ring_gap reports overwritten in-memory records; JSONL may still retain them."), FMonolithActionHandler::CreateStatic(&Poll),
 		FParamSchemaBuilder().Required(TEXT("session_id"), TEXT("string"), TEXT("Session id.")).Optional(TEXT("after_sequence"), TEXT("number"), TEXT("Exclusive sequence cursor; 0 initially."), TEXT("0")).Optional(TEXT("limit"), TEXT("number"), TEXT("1..32 records."), TEXT("16")).Build());
 	R.RegisterAction(TEXT("pie"), TEXT("cancel_session"), TEXT("Idempotently stop this retained session and submit releases/zeros for its own inputs only. Never stops PIE. Poll writer_finished before close."), FMonolithActionHandler::CreateStatic(&Cancel), OwnerSchema().Build());

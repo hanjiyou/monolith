@@ -5,11 +5,17 @@ the existing Monolith plugin, with its own `pie` namespace. It requires no proje
 or Controller base class. No action in this module starts/stops PIE, changes a map,
 possesses a different Pawn, changes PIE settings, or modifies an asset.
 
-This first delivery is the session/input foundation. Animation **identity metadata**
-is included; actual animation parameters/state weights/players and ARC runtime data
-must come from registered providers. They are not implemented by this module yet.
-Managed Input Action injection, automatic authority pairing and SavedMove receipts
-are also explicitly unavailable. Query `capabilities` on the **loaded** DLL.
+Implementation 0.2 adds configurable `reflection` and `runtime_animation` providers,
+semantic key bindings and observation-based condition waits. The animation provider
+is registered by `MonolithAnimation`; the core's default animation field remains
+identity metadata. Managed Input Action injection, automatic authority pairing and
+SavedMove receipts remain unavailable. Query `capabilities` on the **loaded** DLL,
+including its project, process and module path, before attaching.
+
+Persisted authoring shapes are in `Schemas/PIE/scenario.v1.schema.json` and
+`profile.v1.schema.json`. Live validation additionally checks current FKeys, ownership
+and provider options. Additive fields may retain v1; changed field meaning/type or
+required fields need a new schema version. Provider payloads have independent versions.
 
 ## API
 
@@ -33,6 +39,8 @@ evidence. Do not reuse another worker's target/PIE without that session's author
 
 - `observation_target_ids`: up to 8 additional exact handles; the primary is always sampled.
 - `providers`: up to 8 unique provider names; custom data collection is opt-in.
+- `provider_options`: an object keyed by requested provider names, up to 16Ki TCHARs;
+  each provider validates its options before any session is attached.
 - `wall_timeout_seconds`: 1..600, default 60, including time spent ready/paused.
 - `sample_interval_seconds`: game seconds, 0..10, default 1/30. Zero requests each advancing world tick.
 - `observe_game_seconds`: observe-mode duration, 0.001..120, default 5.
@@ -67,6 +75,25 @@ An example `run_steps` request (identifiers are illustrative):
 - `set_axis`: non-mouse 1D FKey and finite `value` in [-1,1]; emitted each advancing target-world tick until changed/zeroed/cleaned up.
 - `mouse_delta`: bounded finite `x` / `y`, submitted once with the actual tick delta.
 - `wait`: finite `game_seconds` in [0,60]. Even zero crosses world steps.
+- `wait_until`: JSON pointer `path` into the last retained frame, `compare`
+  (`eq`, `gt`, `gte`, `lt`, `lte`, `exists`), a scalar `value` except for `exists`, and
+  `timeout_game_seconds` (0.001..60, default 5). Missing/null/type-mismatched fields
+  keep waiting; timeout fails and cleans up. Satisfaction emits the source sequence.
+
+`bindings` maps up to 64 semantic names to actual FKeys. A step can use
+`"binding":"move_forward"` instead of `"key":"W"`; specifying both is rejected.
+Names are project configuration, not portable gameplay meanings. Validation resolves
+all bindings before input and checks held-key ownership using FKey identity.
+
+For example, after key down, wait for actual velocity rather than a guessed tool delay:
+
+```json
+{"op":"wait_until","path":"/endpoints/0/velocity/x","compare":"gt","value":100,"timeout_game_seconds":5}
+```
+
+Conditions are evaluated against the last successful post-actor sample, at the
+configured sampling interval. They are not arbitrary function calls or precise
+within-frame assertions. A field's presence alone does not prove its freshness.
 
 There are 1..256 authored steps; unknown operations/step fields and numeric coercion
 are rejected before any input. The entire plan is validated before side effects.
@@ -139,6 +166,62 @@ on the game thread. Return a JSON value snapshot containing your own status, sou
 frame/update/evaluation identity and freshness. Do not retain UObjects, force animation
 evaluation, fabricate missing fields or read concurrently mutating worker state.
 Duplicate provider names are reported as ambiguous; unloaded providers are unavailable.
+
+### Runtime animation
+
+`runtime_animation` (`monolith.pie.animation.v1`) reads actual skeletal components,
+main/linked/post-process instances, selected reflected variables, the current active
+montage, relevant asset-player caches and state-machine caches. Options:
+
+```json
+{"variables":["Speed"],"include_linked":true,"bones":["hand_r"],"sockets":["weapon"],"max_instances":4,"max_players":16,"max_machines":8}
+```
+
+`component_name` selects an exact mesh name; otherwise at most eight meshes are read.
+Limits are 1..32; variables <=32, bones/sockets <=16 each. Asset players require positive
+cached blend weight, and only supported node base types are covered. Scan limit is 4096
+node properties and 256 state indices per machine. Truncation and absence are explicit. A native AnimInstance may have
+variables but no AnimClassInterface, and therefore no accessible blueprint graph.
+
+Sampling never forces evaluation or waits on animation tasks. Parallel-evaluating
+meshes/instances are skipped. Cached data is labeled
+`latest_completed_cache_not_frame_verified`; bone/socket transforms similarly identify
+the latest cached pose. Post-actor sampling is not an animation completion fence.
+Players/state weights are not a complete graph trace or final-pose correctness proof.
+Per-provider and total sampling duration are recorded to assess cost on each project.
+
+### Reflection and project adapters
+
+`reflection` (`monolith.pie.reflection.v1`) accepts 1..16 named `probes`. Each selects
+`pawn`, `controller`, or a unique `component` by exact `component_name` and/or class path,
+optionally traverses one `object_property`, and reads <=32 dotted struct property paths.
+Structs require explicit scalar leaf paths rather than unbounded whole-struct export.
+Integers are exact strings, floating values are finite numbers, unsupported/missing
+values carry status. This does not enumerate arbitrary memory or mutate objects.
+
+Up to eight explicit getters per probe may be invoked if declared Const/BlueprintPure,
+with no input/out parameters and a single string/bool return. String getters require
+explicit `json_paths` and valid bounded JSON; selected fields retain their original values.
+A getter's declaration is a trusted project contract, not proof of no side effects.
+Getter data owns its freshness: a stored equipment status string can still be stale.
+
+For precision beyond these readbacks, implement the modular provider interface with
+`ValidateOptions` and an explicit versioned schema. ARC class/getter names live in
+`Profiles/PIE/arc-character.json`, never in generic C++ dependencies. SavedMove timestamp/
+stage/acceptance semantics still require a project adapter and honest missing-record handling.
+
+### Repeatable client and harness
+
+`Skills/monolith-pie-testing/scripts/pie_client.py` uses the standard library MCP HTTP
+transport. It requires an explicit URL and expected .uproject, verifies loaded identity,
+and accepts an explicit current target. It records sanitized polls and finally closes
+only its own session. It never starts/stops PIE. See the Skill for invocation.
+
+`Scripts/create_pie_harness.py <fresh-external-directory>` materializes
+`Templates/PIEHarness` as an independent UE 5.8 C++ project with a project-plugin junction.
+It does not build or launch anything. Its Enhanced Input character exercises actual
+W/SpaceBar mappings and reflected input/animation counters without a project-specific
+Pawn base. The native animation fixture cannot itself prove blueprint graph-player coverage.
 
 ## Verification and rollout
 

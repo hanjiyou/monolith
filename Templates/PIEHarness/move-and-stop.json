@@ -1,0 +1,13 @@
+{
+  "schema":"monolith.pie.scenario.v1",
+  "steps":[
+    {"op":"wait","game_seconds":0.3},
+    {"op":"key_down","binding":"move_forward"},
+    {"op":"wait_until","path":"/endpoints/0/velocity/x","compare":"gt","value":100,"timeout_game_seconds":5},
+    {"op":"wait","game_seconds":0.2},
+    {"op":"key_up","binding":"move_forward"},
+    {"op":"wait_until","path":"/endpoints/0/velocity/x","compare":"lt","value":1,"timeout_game_seconds":5},
+    {"op":"tap","binding":"jump","hold_game_seconds":0.1},
+    {"op":"wait","game_seconds":0.3}
+  ]
+}
