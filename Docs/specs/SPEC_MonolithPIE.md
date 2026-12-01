@@ -1,0 +1,154 @@
+# MonolithPIE: attached PIE control and observation, v1
+
+Implementation baseline: UE 5.8 C++ editor projects. `MonolithPIE` is an Editor module in
+the existing Monolith plugin, with its own `pie` namespace. It requires no project Pawn
+or Controller base class. No action in this module starts/stops PIE, changes a map,
+possesses a different Pawn, changes PIE settings, or modifies an asset.
+
+This first delivery is the session/input foundation. Animation **identity metadata**
+is included; actual animation parameters/state weights/players and ARC runtime data
+must come from registered providers. They are not implemented by this module yet.
+Managed Input Action injection, automatic authority pairing and SavedMove receipts
+are also explicitly unavailable. Query `capabilities` on the **loaded** DLL.
+
+## API
+
+All object operations run on the game thread. Actions return without pumping the engine.
+
+| `pie_query` action | Contract |
+| --- | --- |
+| `capabilities` | Actual implemented features, engine version, process id and registered providers. |
+| `list_targets` | Exact live World/Controller/Pawn handles, paths, role, PIE instance and input eligibility. Up to 256 targets; truncation explicit. |
+| `open_session` | Attach to `target_id`; `mode` is `observe` by default or `control`. Returns `session_id` and owner `control_token`. |
+| `run_steps` | Validate and queue one complete `monolith.pie.scenario.v1` plan on a ready control session. Requires owner token. |
+| `poll_session` | Read retained records after `after_sequence`, up to `limit` 1..32. Poll neither ticks the game nor samples objects. |
+| `cancel_session` | Idempotently cancel a retained session, release its own inputs and finish its writer. Requires token; never stops PIE. |
+| `close_session` | Cancel if active; forget only when `writer_finished`. `closed=false` means poll and retry. Requires token. |
+
+The owner token is coordination, not a security boundary for users who can already
+execute arbitrary Editor Python/C++. It is returned at creation and omitted from
+evidence. Do not reuse another worker's target/PIE without that session's authorization.
+
+`open_session` options:
+
+- `observation_target_ids`: up to 8 additional exact handles; the primary is always sampled.
+- `providers`: up to 8 unique provider names; custom data collection is opt-in.
+- `wall_timeout_seconds`: 1..600, default 60, including time spent ready/paused.
+- `sample_interval_seconds`: game seconds, 0..10, default 1/30. Zero requests each advancing world tick.
+- `observe_game_seconds`: observe-mode duration, 0.001..120, default 5.
+
+At most 4 active and 16 retained sessions. Close terminal sessions after reading them.
+Control takes an exclusive lease on its actual PC. Legacy Monolith input holds,
+spectator detach state and running smoke sessions block managed attachment. Legacy
+input actions refuse an active managed control lease, and cooperative stop/map-load
+actions refuse active managed sessions. This does not block human input, arbitrary
+project code, console commands or independently executed Python.
+
+## Input scenario
+
+An example `run_steps` request (identifiers are illustrative):
+
+```json
+{
+  "session_id": "from-open-session",
+  "control_token": "from-open-session",
+  "schema": "monolith.pie.scenario.v1",
+  "steps": [
+    {"op": "key_down", "key": "W"},
+    {"op": "wait", "game_seconds": 1.0},
+    {"op": "key_up", "key": "W"},
+    {"op": "tap", "key": "SpaceBar", "hold_game_seconds": 0.05}
+  ]
+}
+```
+
+- `key_down` / `key_up`: digital FKey; releases must match a down in this plan.
+- `tap`: down, positive game-time wait and up, expanded before execution.
+- `set_axis`: non-mouse 1D FKey and finite `value` in [-1,1]; emitted each advancing target-world tick until changed/zeroed/cleaned up.
+- `mouse_delta`: bounded finite `x` / `y`, submitted once with the actual tick delta.
+- `wait`: finite `game_seconds` in [0,60]. Even zero crosses world steps.
+
+There are 1..256 authored steps; unknown operations/step fields and numeric coercion
+are rejected before any input. The entire plan is validated before side effects.
+The first implementation dispatches **at most one step per advancing target-world
+tick**. A wait starts on its own step; its completion does not dispatch the next
+operation in the same tick. Therefore this is a minimum game-duration contract,
+not exact millisecond timing or evidence that the Controller processed an input batch.
+
+Input uses the selected local `PlayerController::InputKey`; UE 5.8 uses simulated
+`FInputKeyEventArgs` with the owning platform user's primary device. Enhanced Input
+projects go through their normal key mappings/modifiers/triggers/bindings. No gameplay
+function or Action callback is invoked directly. The returned `handled_raw` value is
+saved independently of dispatch and business success. This does not exercise window
+focus, Slate/UMG interception or hardware routing before the Controller.
+
+## Sampling, endpoints and clocks
+
+World pre-actor tick dispatches steps; world post-actor tick samples actual objects.
+World time must advance, and duplicate post callbacks at the same time do not create
+extra samples. The Editor ticker is used only for wall timeout/expired target checks.
+Repossessed/destroyed targets fail; no next-PIE or first-world fallback occurs.
+
+Each sample includes the actual Actor location, rotation and velocity; CMC mode,
+acceleration, velocity and ground/falling flags where available; and bounded Mesh /
+AnimInstance identity metadata. Property availability does not imply action success.
+Snapshots taken after the last authored operation precede automatic cleanup.
+
+Additional endpoints are explicit **selections**, not a claim that two Pawns are
+the same network player. Discovery exposes player ids and identities to assist the
+caller, but a player id alone is not transport proof. A selected Authority in another
+PIE World in this process is read directly. Its phase is
+`other_world_latest_read_not_atomic`; timestamps belong to its own world. The local
+controller remains the only injected endpoint. Independent processes are unsupported.
+
+## Evidence and cleanup
+
+Every session creates a new GUID directory under `Saved/Monolith/PIE/`:
+
+- `manifest.json`: initial engine/project/target identities and attachment contract.
+- `events.jsonl`: input calls, original booleans, plan and lifecycle records.
+- `frames.jsonl`: continuous snapshots with endpoint identities and per-world times.
+- `summary.json`: stop/cleanup receipt at writer-enqueue time, not a disk-flush proof.
+
+`monolith.pie.record.v1` has a single increasing sequence across events and frames,
+an exact string `engine_frame`, wall elapsed time, target world-step count and session
+identity. In-memory evidence retains 256 rows. Poll reports oldest/latest/cursor,
+`ring_gap` and `has_more`; a missing ring record is not an execution failure or a
+fabricated success. Consult the persisted JSONL after the writer finishes.
+
+A value-only FIFO writer owns disk handles. It uses a bounded 4 MiB queue plus a small
+terminal-record reserve; overflow/write errors fail the session and appear in poll.
+Rows are bounded to 65,536 TCHARs, sampling to 10,000 snapshots. Provider implementations
+are trusted local C++ and must bound the work they perform before returning a row.
+
+On completion, timeout, cancellation, end PIE or module shutdown, cleanup submits
+releases/axis zeros only for this session's ledger. It does **not** flush all pressed
+keys. Release submission is not proof that a paused/non-ticking Controller consumed
+the release. A dead target is reported instead of touching another Controller.
+`writer_finished=true` plus empty `writer_error` is the flush result available via poll;
+the summary necessarily predates that result. Preserve poll's final writer status.
+`business_result` remains `observations_only_not_analyzed` even when status is complete.
+
+## Provider extension
+
+Implement `IMonolithPIEObservationProvider` in an Editor module that depends on
+`MonolithPIE`, then register/unregister it with `IModularFeatures` using
+`IMonolithPIEObservationProvider::FeatureName()`. No project Pawn inheritance is needed.
+`Observe` receives borrowed current World/Controller/Pawn objects and the read phase
+on the game thread. Return a JSON value snapshot containing your own status, source
+frame/update/evaluation identity and freshness. Do not retain UObjects, force animation
+evaluation, fabricate missing fields or read concurrently mutating worker state.
+Duplicate provider names are reported as ambiguous; unloaded providers are unavailable.
+
+## Verification and rollout
+
+`Monolith.PIE.Model.ScheduleAndEvidenceCursors` covers game-time stepping, hold/release,
+duplicate/backward time, zero waits and cursor gaps/pagination. The same model can run
+without UE by defining `MONOLITH_PIE_STANDALONE_TEST` for its test translation unit.
+`Monolith.PIE.Validation.RejectBeforeLiveInput` exercises malformed plans and ownership
+rejections before any live input, PIE start or asset mutation.
+
+Full UBT/UHT build, loaded-module discovery, owned PIE tests and second-project
+verification remain required before claiming runtime/cross-project acceptance.
+The ARC project's normal build entry is `build_and_start_arcraidersreverse.bat`;
+do not use Live Coding or close another owner's Editor. ARC runtime tests use Entry.

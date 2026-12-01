@@ -157,6 +157,11 @@
 			"LoadingPhase": "Default"
 		},
 		{
+			"Name": "MonolithPIE",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		},
+		{
 			"Name": "MonolithEditor",
 			"Type": "Editor",
 			"LoadingPhase": "Default"

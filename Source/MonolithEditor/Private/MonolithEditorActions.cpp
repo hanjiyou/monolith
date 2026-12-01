@@ -1,4 +1,5 @@
 #include "MonolithEditorActions.h"
+#include "MonolithPIEService.h"
 #include "MonolithJsonUtils.h"
 #include "MonolithParamSchema.h"
 #include "EditorAssetLibrary.h"
@@ -1738,6 +1739,11 @@ namespace
 	// Returns true when it is safe to call LoadLevel; false (with OutError) to refuse.
 	bool EnsureNoResidentPieWorldBeforeMapLoad(FString& OutError)
 	{
+		if (FMonolithPIEService::HasActiveSessions())
+		{
+			OutError = TEXT("A managed pie session is active; its owner must close it before map loading or PIE teardown.");
+			return false;
+		}
 		if (!GEditor)
 		{
 			OutError = TEXT("GEditor unavailable — cannot evaluate PIE residency before map load.");
@@ -2002,6 +2008,7 @@ bool FMonolithEditorActions::StartPieInternal(FString& OutError, bool bSuppressM
 
 bool FMonolithEditorActions::StopPieInternal()
 {
+	if (FMonolithPIEService::HasActiveSessions()) return false;
 	if (!GEditor)
 	{
 		return false;
@@ -2084,6 +2091,7 @@ FMonolithActionResult FMonolithEditorActions::HandleStartPIE(const TSharedPtr<FJ
 
 FMonolithActionResult FMonolithEditorActions::HandleStopPIE(const TSharedPtr<FJsonObject>& Params)
 {
+	if (FMonolithPIEService::HasActiveSessions()) return FMonolithActionResult::Error(TEXT("A managed pie session is active; its owner must cancel/close it before stopping PIE."));
 	if (!GEditor) return FMonolithActionResult::Error(TEXT("GEditor not available"));
 
 	const bool bWasRunning = StopPieInternal();
@@ -6318,6 +6326,7 @@ FMonolithActionResult FMonolithEditorActions::HandlePollPieSmoke(const TSharedPt
 
 FMonolithActionResult FMonolithEditorActions::HandleStopPieSmoke(const TSharedPtr<FJsonObject>& Params)
 {
+	if (FMonolithPIEService::HasActiveSessions()) return FMonolithActionResult::Error(TEXT("A managed pie session is active; stop_pie_smoke cannot tear down its PIE."));
 	using namespace MonolithEditorPieSmoke;
 
 	FString SessionId;

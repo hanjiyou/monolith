@@ -1,4 +1,6 @@
 #include "MonolithPieInputActions.h"
+#include "MonolithPIEService.h"
+#include "MonolithPieSmokeSession.h"
 #include "MonolithPieObjectActions.h"
 #include "MonolithParamSchema.h"
 
@@ -144,6 +146,7 @@ namespace
 			HeldInputs.Reset();
 			StopTicker();
 		}
+		bool IsBusy() const { return HeldRotations.Num() > 0 || HeldInputs.Num() > 0; }
 
 	private:
 		FPieInputHoldRegistry() = default;
@@ -300,6 +303,7 @@ namespace
 		}
 
 		void ClearAll() { States.Reset(); }
+		bool IsBusy() const { return States.Num() > 0; }
 
 	private:
 		FPieSpectatorRegistry() = default;
@@ -325,6 +329,11 @@ namespace
 
 void FMonolithPieInputActions::RegisterPieEndHook()
 {
+	FMonolithPIEService::RegisterExternalActivity(TEXT("legacy_input_and_smoke"), []
+	{
+		return FPieInputHoldRegistry::Get().IsBusy() || FPieSpectatorRegistry::Get().IsBusy() ||
+			FPieSmokeSessionManager::Get().HasRunningSessions();
+	});
 	if (!GPrePieEndedHandle.IsValid())
 	{
 		GPrePieEndedHandle = FEditorDelegates::PrePIEEnded.AddLambda([](const bool /*bIsSimulating*/) { ClearPieInputState(); });
@@ -333,6 +342,7 @@ void FMonolithPieInputActions::RegisterPieEndHook()
 
 void FMonolithPieInputActions::UnregisterPieEndHook()
 {
+	FMonolithPIEService::UnregisterExternalActivity(TEXT("legacy_input_and_smoke"));
 	if (GPrePieEndedHandle.IsValid())
 	{
 		FEditorDelegates::PrePIEEnded.Remove(GPrePieEndedHandle);
@@ -504,6 +514,7 @@ void FMonolithPieInputActions::RegisterActions(FMonolithToolRegistry& Registry)
 
 FMonolithActionResult FMonolithPieInputActions::HandleSetControlRotation(const TSharedPtr<FJsonObject>& Params)
 {
+	if (FMonolithPIEService::HasActiveInputLease()) return FMonolithActionResult::Error(TEXT("A managed pie control session owns input; use its owner token or close it first."));
 	UWorld* PieWorld = GetPieWorld();
 	if (!PieWorld)
 	{
@@ -555,6 +566,7 @@ FMonolithActionResult FMonolithPieInputActions::HandleSetControlRotation(const T
 
 FMonolithActionResult FMonolithPieInputActions::HandleInjectInputAction(const TSharedPtr<FJsonObject>& Params)
 {
+	if (FMonolithPIEService::HasActiveInputLease()) return FMonolithActionResult::Error(TEXT("A managed pie control session owns input; do not mix Action injection with its key contract."));
 	UWorld* PieWorld = GetPieWorld();
 	if (!PieWorld)
 	{
@@ -630,6 +642,7 @@ FMonolithActionResult FMonolithPieInputActions::HandleInjectInputAction(const TS
 
 FMonolithActionResult FMonolithPieInputActions::HandlePossessSpectatorFree(const TSharedPtr<FJsonObject>& Params)
 {
+	if (FMonolithPIEService::HasActiveInputLease()) return FMonolithActionResult::Error(TEXT("A managed pie control session owns its Controller/Pawn identity; close it before possession changes."));
 	UWorld* PieWorld = GetPieWorld();
 	if (!PieWorld)
 	{

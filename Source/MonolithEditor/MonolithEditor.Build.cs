@@ -16,6 +16,7 @@ public class MonolithEditor : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{
 			"MonolithCore",
+			"MonolithPIE",
 			"MonolithIndex",
 			"SQLiteCore",
 			"MonolithSource",

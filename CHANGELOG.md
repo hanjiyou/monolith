@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `MonolithPIE` Editor module with a `pie` namespace for exact attached targets,
+  owner-scoped control sessions, normal Controller key/axis/mouse input, game-time
+  steps, actual movement/animation-identity snapshots, explicit same-process extra
+  observation targets, bounded cursor evidence and asynchronous JSONL persistence.
+  Project-specific observation providers use a public modular-feature interface.
+  Sessions do not start/stop PIE or change maps/settings; animation graph/player
+  providers, automatic network pairing and SavedMove receipts remain separate work.
+- `monolith-pie-testing` skill source and v1 API/evidence contract. Legacy Monolith
+  input, stop and map-load paths now coordinate with active managed sessions.
+
 ## [0.23.0] - 2026-09-10
 
 Two new namespaces, `input` and `localization`, and a release built largely out of the gap between what an action *reported* and what it *did* — a Sound Cue edit that asserted instead of failing, an index that hung the editor on exit, a UI rebuild that reset properties it never mentioned, and instanced input modifiers that read back as `None` after a reload with nothing anywhere flagging the loss.

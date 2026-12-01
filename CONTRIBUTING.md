@@ -49,6 +49,7 @@ Each module owns a specific domain:
 | **MonolithNiagara** | `niagara` | Particle systems, emitters, modules, renderers, HLSL, dynamic inputs, event handlers, sim stages |
 | **MonolithMesh** | `mesh` | Mesh inspection, scene manipulation, spatial queries, blockout, procedural geometry, lighting, experimental town gen |
 | **MonolithEditor** | `editor`, `animation` | Build triggers, live compile, log capture, crash context, scene capture, texture import |
+| **MonolithPIE** | `pie` | Attached PIE sessions, exact targets, owned key input, movement observations, provider extension and bounded evidence |
 | **MonolithConfig** | `config` | INI resolution, explain, diff, search |
 | **MonolithIndex** | `project` | SQLite FTS5 deep project indexer |
 | **MonolithSource** | `source` | Engine source lookup, call graphs, class hierarchy |
@@ -307,7 +308,7 @@ Then use Claude Code or any MCP-compatible client to interact with the tools.
 
 - **Discovery/dispatch pattern** — Each domain exposes one `{namespace}_query(action, params)` MCP tool. The registry dispatches to the correct handler. This keeps AI context lean (a couple of dozen dispatch tools instead of one endpoint per action).
 - **Thread safety** — `FMonolithToolRegistry` releases its lock before executing handlers. DB access uses `FCriticalSection`.
-- **Stateless server** — No session tracking. Every request is independent.
+- **Request dispatch** — Requests are dispatched independently; PIE tools additionally own explicit, bounded session state and lifecycle cleanup.
 - **MCP protocol version** — 2025-03-26, Streamable HTTP transport.
 
 ---

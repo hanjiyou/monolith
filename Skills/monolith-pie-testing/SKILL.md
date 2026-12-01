@@ -1,0 +1,59 @@
+---
+name: monolith-pie-testing
+description: Drive an authorized Unreal PIE player through Monolith's managed key-input sessions and collect movement or registered-provider observations. Use for repeatable gameplay input tests and runtime state evidence; asset authoring and independent server processes use other workflows.
+---
+
+# Managed PIE input and observation
+
+Use the connected Monolith instance for the intended Editor/project. Discover the
+`pie` namespace and inspect each action's current schema before calling it. Read
+`capabilities` from the loaded module: source code or a successful build is not proof
+that the running Editor has this version. If the namespace is missing, report that
+the editor/plugin needs the appropriate build; do not silently replace a managed
+session with arbitrary gameplay function calls or a per-run generated input bridge.
+
+Read [the v1 session contract](references/session-contract.md) when authoring steps,
+adding observation targets/providers, or interpreting timing and writer status.
+
+## Operate the session
+
+- Confirm authorization/ownership of the intended PIE and its project/map. Creating
+  an attached session does not grant ownership of another worker's PIE. Honor project
+  instructions for builds and scenes; the plugin itself does not hard-code a map.
+- Call `list_targets`; bind the exact returned target handle and verify its actual
+  World/PC/Pawn paths, local control and role. Never select the first PIE world blindly.
+- Open `mode: control` for input, or `observe` for sampling only. Retain the returned
+  session id and owner token; keep the token out of deliverable evidence/reports.
+- Submit one complete `monolith.pie.scenario.v1` plan using `run_steps`. Use actual
+  FKeys valid for that project. A key plan traverses the project's input mappings;
+  direct Input Action injection has a different contract and is not implemented by
+  this managed-session version.
+- Poll with the returned exclusive sequence cursor. The plugin advances steps and
+  samples inside the engine; do not sleep/block the Editor or issue tool calls per
+  physical/animation frame. Distinguish game duration from wall timeout.
+- On completion/failure/cancellation, preserve records and poll until the writer
+  finishes. Record any writer error or ring gap. Close the session only after reading
+  its final status; `closed: false` means it is still draining and should be retried.
+- Cancel this session on interruption when possible. Release only its resources.
+  Attached sessions never authorize stopping PIE or restoring someone else's settings.
+
+## Interpret the evidence
+
+Keep input submission, raw handled boolean, motion execution, animation state and
+visual appearance separate. `complete` means the observer/plan reached its end;
+`business_result` is still observations-only until the relevant evidence is analyzed.
+False `InputKey` return does not by itself establish failure or success.
+
+Basic animation output is identity metadata. Request a registered provider for
+actual parameters/state/player evidence and verify its freshness/coverage. Do not
+call metadata-only snapshots a complete animation-graph observation. Where final
+pose, item grip or visibility matters, obtain appropriately owned camera evidence.
+
+For server movement, select the exact Authority target in the same Editor process
+as an additional observation target. Verify player/owner identity; discovery does
+not automatically prove pairing. Two reads are not atomic, and shared frame numbers
+are not SavedMove acceptance proof. Precise timestamp/stage receipts require a
+project provider. Missing, stale or truncated data remains unknown/uncovered.
+
+Preserve original JSONL/FAIL records and analyze separately. Report what was actually
+built and exercised, including any untested runtime or cross-project limits.

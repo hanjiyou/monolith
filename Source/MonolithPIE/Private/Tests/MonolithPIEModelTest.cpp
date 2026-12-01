@@ -1,0 +1,58 @@
+#include "../MonolithPIEModel.h"
+
+namespace
+{
+std::vector<std::string> Errors;
+void Require(bool Value, const char* Message) { if (!Value) Errors.emplace_back(Message); }
+
+void CheckModel()
+{
+	using namespace MonolithPIEModel;
+	Errors.clear();
+	FSchedule Plan;
+	Plan.Start({{EOp::KeyDown, "W"}, {EOp::Wait, "", 0, 0, 0.2}, {EOp::KeyUp, "W"}});
+	const auto Press = Plan.Advance(10.0);
+	Require(Press && Press->Op == EOp::KeyDown, "press first");
+	Require(!Plan.Advance(10.0), "same world time cannot advance twice");
+	Require(!Plan.Advance(9.9), "backward world time cannot consume a step");
+	Require(!Plan.Advance(10.1), "wait starts on its own world step");
+	Require(!Plan.Advance(10.2) && Plan.StepIndex() == 1, "wait uses game seconds");
+	Require(!Plan.Advance(10.31) && Plan.StepIndex() == 2, "wait completion does not dispatch release in same step");
+	const auto Release = Plan.Advance(10.4);
+	Require(Release && Release->Op == EOp::KeyUp && Plan.Complete(), "release after hold");
+	Require(!Plan.Advance(11.0), "complete plan does not repeat inputs");
+	Plan.Start({{EOp::Wait, "", 0, 0, 0}, {EOp::KeyDown, "SpaceBar"}});
+	Require(!Plan.Advance(0) && !Plan.Advance(0.1), "zero wait crosses world steps");
+	Require(Plan.Advance(0.2).has_value(), "next step after zero wait");
+	TRing<int> Ring(3);
+	for (int I = 1; I <= 5; ++I) Ring.Append(I);
+	auto Page = Ring.Read(0, 2);
+	Require(Page.Gap && Page.Oldest == 3 && Page.Latest == 5, "overflow reports original sequence gap");
+	Require(Page.More && Page.Cursor == 4 && Page.Records[0].Value == 3, "bounded first cursor page");
+	Page = Ring.Read(Page.Cursor, 2);
+	Require(!Page.Gap && !Page.More && Page.Records.size() == 1 && Page.Records[0].Value == 5, "cursor resumes without duplicates");
+	Require(Ring.Read(6, 2).InvalidCursor, "future cursor is rejected");
+	Require(Ring.Read(5, 2).Records.empty(), "poll alone creates no evidence");
+}
+}
+
+#ifdef MONOLITH_PIE_STANDALONE_TEST
+#include <iostream>
+int main()
+{
+	CheckModel();
+	for (const auto& Error : Errors) std::cerr << Error << '\n';
+	if (Errors.empty()) std::cout << "MonolithPIE model checks passed\n";
+	return Errors.empty() ? 0 : 1;
+}
+#elif WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMonolithPIEModelTest, "Monolith.PIE.Model.ScheduleAndEvidenceCursors",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FMonolithPIEModelTest::RunTest(const FString&)
+{
+	CheckModel();
+	for (const auto& Error : Errors) AddError(UTF8_TO_TCHAR(Error.c_str()));
+	return Errors.empty();
+}
+#endif
