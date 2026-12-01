@@ -231,7 +231,10 @@ without UE by defining `MONOLITH_PIE_STANDALONE_TEST` for its test translation u
 `Monolith.PIE.Validation.RejectBeforeLiveInput` exercises malformed plans and ownership
 rejections before any live input, PIE start or asset mutation.
 
-Full UBT/UHT build, loaded-module discovery, owned PIE tests and second-project
-verification remain required before claiming runtime/cross-project acceptance.
+An independent UE 5.8.4 UBT/UHT build, loaded-module checks, native and actual blueprint
+graph observations, same-process networking and owner cleanup have been exercised;
+see [the dated validation report](../validation/2026-12-01-pie-harness.md) for exact
+coverage and evidence. Fresh host-project acceptance after shared deployment remains
+required before claiming that an existing Editor has the new module.
 The ARC project's normal build entry is `build_and_start_arcraidersreverse.bat`;
 do not use Live Coding or close another owner's Editor. ARC runtime tests use Entry.
