@@ -1,5 +1,8 @@
 #include "MonolithAnimationModule.h"
 #include "MonolithPIEAnimationProvider.h"
+#include "MonolithPIEAdaptiveAnimationProvider.h"
+#include "MonolithAnimBindingTracker.h"
+#include "MonolithAnimAdaptiveActions.h"
 #include "MonolithJsonUtils.h"
 #include "MonolithAnimationActions.h"
 #include "MonolithAnimationRuntimeActions.h"
@@ -22,8 +25,11 @@
 
 void FMonolithAnimationModule::StartupModule()
 {
+	FMonolithAnimBindingTracker::Get().Startup();
 	MonolithPIEAnimationProvider::Register();
+	FMonolithPIEAdaptiveAnimationProvider::Register();
 	FMonolithAnimationActions::RegisterActions(FMonolithToolRegistry::Get());
+	FMonolithAnimAdaptiveActions::RegisterActions(FMonolithToolRegistry::Get());
 	FMonolithAnimationRuntimeActions::RegisterActions(FMonolithToolRegistry::Get());
 	FMonolithPoseSearchActions::RegisterActions(FMonolithToolRegistry::Get());
 	FMonolithMirrorTableActions::RegisterActions(FMonolithToolRegistry::Get());
@@ -48,7 +54,9 @@ void FMonolithAnimationModule::StartupModule()
 
 void FMonolithAnimationModule::ShutdownModule()
 {
+	FMonolithPIEAdaptiveAnimationProvider::Unregister();
 	MonolithPIEAnimationProvider::Unregister();
+	FMonolithAnimBindingTracker::Get().Shutdown();
 	FMonolithAnimationBulkFillAdapter::Unregister();
 	FMonolithToolRegistry::Get().UnregisterNamespace(TEXT("animation"));
 	FMonolithToolRegistry::Get().UnregisterNamespace(TEXT("chooser"));

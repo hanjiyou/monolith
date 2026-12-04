@@ -114,7 +114,7 @@ struct FSession
 	TArray<FString> Providers;
 	TSharedPtr<FJsonObject> ProviderOptions;
 	TSharedPtr<FJsonObject> LastFrame;
-	bool Control = false, CompleteAfterPost = false;
+	bool Control = false, CompleteAfterPost = false, LastBindingHealthy = true;
 	double OpenWall = 0, WallLimit = 60, GameStart = 0, ObserveDuration = 5, LastWorldTime = 0, LastPostTime = -1, LastSampleTime = -1, SampleInterval = 1.0 / 30.0;
 	uint64 WorldSteps = 0, Samples = 0, WriterDropped = 0;
 	FSchedule Schedule;
@@ -357,6 +357,56 @@ public:
 		const FString Text = Encode(Row);
 		if (Text.IsEmpty() || Text.Len() > MaxRowCharacters)
 		{
+			auto Marker = Object();
+			Marker->SetStringField(TEXT("schema"), TEXT("monolith.pie.record.v1"));
+			Marker->SetStringField(TEXT("session_id"), S.Id);
+			Marker->SetStringField(TEXT("kind"), TEXT("size_limit_marker"));
+			Marker->SetNumberField(TEXT("sequence"), S.Ring.Latest() + 1);
+			Marker->SetStringField(TEXT("engine_frame"), LexToString(GFrameCounter));
+			Marker->SetNumberField(TEXT("wall_elapsed_seconds"), FPlatformTime::Seconds() - S.OpenWall);
+			Marker->SetNumberField(TEXT("target_world_steps"), S.WorldSteps);
+			Marker->SetStringField(TEXT("attempted_kind"), Kind);
+			Marker->SetNumberField(TEXT("measured_tchars"), Text.Len());
+			Marker->SetNumberField(TEXT("limit_tchars"), MaxRowCharacters);
+			const TArray<TSharedPtr<FJsonValue>>* EndpointsArr = nullptr;
+			if (Row->TryGetArrayField(TEXT("endpoints"), EndpointsArr) && EndpointsArr)
+			{
+				TArray<TSharedPtr<FJsonValue>> Breakdown;
+				for (int32 EpIdx = 0; EpIdx < EndpointsArr->Num(); ++EpIdx)
+				{
+					const auto& EpVal = (*EndpointsArr)[EpIdx];
+					if (!EpVal.IsValid() || EpVal->Type != EJson::Object) continue;
+					const auto EpObj = EpVal->AsObject();
+					auto EpRow = Object();
+					EpRow->SetNumberField(TEXT("endpoint_index"), EpIdx);
+					EpRow->SetNumberField(TEXT("total_tchars"), Encode(EpObj).Len());
+					const TArray<TSharedPtr<FJsonValue>>* ProvsArr = nullptr;
+					if (EpObj->TryGetArrayField(TEXT("providers"), ProvsArr) && ProvsArr)
+					{
+						TArray<TSharedPtr<FJsonValue>> ProvBreakdown;
+						for (const auto& PVal : *ProvsArr)
+						{
+							if (!PVal.IsValid() || PVal->Type != EJson::Object) continue;
+							const auto PObj = PVal->AsObject();
+							FString PName;
+							PObj->TryGetStringField(TEXT("provider"), PName);
+							auto PRow = Object();
+							PRow->SetStringField(TEXT("provider"), PName);
+							PRow->SetNumberField(TEXT("tchars"), Encode(PObj).Len());
+							ProvBreakdown.Add(MakeShared<FJsonValueObject>(PRow));
+						}
+						EpRow->SetArrayField(TEXT("providers"), ProvBreakdown);
+					}
+					Breakdown.Add(MakeShared<FJsonValueObject>(EpRow));
+				}
+				Marker->SetArrayField(TEXT("endpoint_tchars"), Breakdown);
+			}
+			const FString MarkerText = Encode(Marker);
+			if (!MarkerText.IsEmpty() && MarkerText.Len() <= MaxRowCharacters)
+			{
+				S.Ring.Append(Marker);
+				S.Writer->Enqueue(TEXT("events.jsonl"), MarkerText + TEXT("\n"), true);
+			}
 			++S.WriterDropped;
 			Finish(S, TEXT("failed"), TEXT("record_serialization_or_size_limit_failure"));
 			return;
@@ -561,6 +611,49 @@ public:
 					Row->SetObjectField(TEXT("owned_key_states"), Keys);
 				}
 				Record(S, TEXT("frame"), Row); S.LastFrame = Row; S.LastSampleTime = Now; ++S.Samples;
+				if (S.Active())
+				{
+					bool bAllBindingsHealthy = true;
+					TArray<TSharedPtr<FJsonValue>> UnhealthyProviders;
+					for (int32 EpIdx = 0; EpIdx < Endpoints.Num(); ++EpIdx)
+					{
+						const auto& EpVal = Endpoints[EpIdx];
+						if (!EpVal.IsValid() || EpVal->Type != EJson::Object) continue;
+						const TArray<TSharedPtr<FJsonValue>>* ProvsArr = nullptr;
+						if (!EpVal->AsObject()->TryGetArrayField(TEXT("providers"), ProvsArr) || !ProvsArr) continue;
+						for (const auto& PVal : *ProvsArr)
+						{
+							if (!PVal.IsValid() || PVal->Type != EJson::Object) continue;
+							const auto PObj = PVal->AsObject();
+							const TSharedPtr<FJsonObject>* DataObj = nullptr;
+							if (!PObj->TryGetObjectField(TEXT("data"), DataObj) || !DataObj || !DataObj->IsValid()) continue;
+							bool bProviderHealthy = true;
+							if ((*DataObj)->TryGetBoolField(TEXT("binding_healthy"), bProviderHealthy) && !bProviderHealthy)
+							{
+								bAllBindingsHealthy = false;
+								auto URow = Object();
+								URow->SetNumberField(TEXT("endpoint_index"), EpIdx);
+								FString PName, PStatus;
+								PObj->TryGetStringField(TEXT("provider"), PName);
+								(*DataObj)->TryGetStringField(TEXT("status"), PStatus);
+								URow->SetStringField(TEXT("provider"), PName);
+								URow->SetStringField(TEXT("status"), PStatus);
+								double StaleCount = 0;
+								if ((*DataObj)->TryGetNumberField(TEXT("stale_count"), StaleCount)) URow->SetNumberField(TEXT("stale_count"), StaleCount);
+								UnhealthyProviders.Add(MakeShared<FJsonValueObject>(URow));
+							}
+						}
+					}
+					if (!bAllBindingsHealthy && S.LastBindingHealthy)
+					{
+						auto Boundary = Object();
+						Boundary->SetStringField(TEXT("event"), TEXT("provider_binding_unhealthy"));
+						Boundary->SetNumberField(TEXT("frame_sequence"), Row->GetNumberField(TEXT("sequence")));
+						Boundary->SetArrayField(TEXT("unhealthy_providers"), UnhealthyProviders);
+						Record(S, TEXT("boundary"), Boundary);
+					}
+					S.LastBindingHealthy = bAllBindingsHealthy;
+				}
 			}
 			if (S.Samples >= 10000) Finish(S, TEXT("failed"), TEXT("sample_limit_reached"));
 			else if (S.CompleteAfterPost) Finish(S, TEXT("complete"), TEXT("steps_dispatched_final_post_actor_sample_taken"));
@@ -600,7 +693,7 @@ FMonolithActionResult FMonolithPIEActions::Capabilities(const TSharedPtr<FJsonOb
 	Out->SetStringField(TEXT("implementation_version"), TEXT("0.2.0"));
 	Out->SetStringField(TEXT("project_file"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
 	Out->SetStringField(TEXT("module_file"), FModuleManager::Get().GetModuleFilename(TEXT("MonolithPIE")));
-	Out->SetArrayField(TEXT("available"), Strings({TEXT("attached_PIE_sessions"), TEXT("controller_key"), TEXT("semantic_key_bindings"), TEXT("observation_condition_waits"), TEXT("provider_options"), TEXT("mouse_delta"), TEXT("axis_1d"), TEXT("actor_movement"), TEXT("animation_identity_only"), TEXT("explicit_same_process_observation_targets"), TEXT("modular_observation_providers"), TEXT("bounded_cursor_ring"), TEXT("async_JSONL_writer")}));
+	Out->SetArrayField(TEXT("available"), Strings({TEXT("attached_PIE_sessions"), TEXT("controller_key"), TEXT("semantic_key_bindings"), TEXT("observation_condition_waits"), TEXT("provider_options"), TEXT("mouse_delta"), TEXT("axis_1d"), TEXT("actor_movement"), TEXT("animation_identity_only"), TEXT("explicit_same_process_observation_targets"), TEXT("modular_observation_providers"), TEXT("bounded_cursor_ring"), TEXT("async_JSONL_writer"), TEXT("record_size_limit_marker"), TEXT("provider_stale_boundary_events")}));
 	Out->SetArrayField(TEXT("not_available"), Strings({TEXT("managed_action_injection"), TEXT("automatic_authority_pairing"), TEXT("SavedMove_receipts"), TEXT("full_animation_graph"), TEXT("input_processing_receipts"), TEXT("PIE_start_stop_ownership"), TEXT("separate_process_observation")}));
 	TArray<TSharedPtr<FJsonValue>> Names;
 	for (auto* Provider : IModularFeatures::Get().GetModularFeatureImplementations<IMonolithPIEObservationProvider>(IMonolithPIEObservationProvider::FeatureName()))

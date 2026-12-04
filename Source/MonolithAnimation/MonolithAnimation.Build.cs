@@ -66,6 +66,7 @@ public class MonolithAnimation : ModuleRules
 			"MonolithPIE",
 			"AssetRegistry", // IAssetRegistry / FAssetRegistryModule — used directly by the chooser read actions.
 			"UnrealEd",
+			"Kismet",       // FBlueprintCompilationManager::IsGeneratedClassLayoutReady() for live compile truth gate.
 			"Slate",        // STableRow/SCompoundWidget instantiation (FRetargetChainElement rows).
 			"SlateCore",    // FSlateAttributeDescriptor / SWidget::PrivateRegisterAttributes — was
 			                // transitively satisfied on 5.7, not re-exported on 5.8; link explicitly on both.
