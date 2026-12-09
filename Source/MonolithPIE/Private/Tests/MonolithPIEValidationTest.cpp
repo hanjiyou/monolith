@@ -2,6 +2,7 @@
 #include "../MonolithPIEActions.h"
 #include "../MonolithPIEReflectionProvider.h"
 #include "Misc/AutomationTest.h"
+#include <limits>
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMonolithPIEValidationTest, "Monolith.PIE.Validation.RejectBeforeLiveInput",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
@@ -39,6 +40,46 @@ bool FMonolithPIEValidationTest::RunTest(const FString&)
 	TestTrue(TEXT("ordered boolean condition rejected"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("scalar comparison")));
 	Until->SetNumberField(TEXT("value"), 100);
 	TestTrue(TEXT("numeric condition validates before absent session"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("unknown session")));
+	auto Face = MakeShared<FJsonObject>();
+	Face->SetStringField(TEXT("op"), TEXT("face_yaw"));
+	Face->SetNumberField(TEXT("target_yaw"), 181);
+	Params->SetArrayField(TEXT("steps"), {MakeShared<FJsonValueObject>(Face)});
+	TestTrue(TEXT("face_yaw requires a game timeout"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("timeout_game_seconds")));
+	Face->SetNumberField(TEXT("timeout_game_seconds"), 5);
+	TestTrue(TEXT("mouse mapping required before a session lookup"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("mouse_x")));
+	Bindings->SetStringField(TEXT("mouse_x"), TEXT("MouseX"));
+	Face->SetNumberField(TEXT("tolerance_deg"), 0);
+	TestEqual(TEXT("zero yaw tolerance rejected"), FMonolithPIEActions::Run(Params).ErrorCode, -32602);
+	Face->RemoveField(TEXT("tolerance_deg"));
+	Face->SetNumberField(TEXT("yaw_gain"), 0);
+	TestTrue(TEXT("zero sensitivity is rejected"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("yaw_gain")));
+	Face->SetNumberField(TEXT("yaw_gain"), -0.5);
+	Face->SetNumberField(TEXT("target_yaw"), std::numeric_limits<double>::infinity());
+	TestTrue(TEXT("nonfinite yaw rejected"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("finite target_yaw")));
+	Face->SetNumberField(TEXT("target_yaw"), -181);
+	TestTrue(TEXT("signed sensitivity is allowed"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("unknown session")));
+	auto Move = MakeShared<FJsonObject>();
+	Move->SetStringField(TEXT("op"), TEXT("move_to"));
+	Move->SetNumberField(TEXT("timeout_game_seconds"), 5);
+	auto Location = MakeShared<FJsonObject>(); Location->SetNumberField(TEXT("x"), 10);
+	Move->SetObjectField(TEXT("target_location"), Location);
+	Params->SetArrayField(TEXT("steps"), {MakeShared<FJsonValueObject>(Move)});
+	TestTrue(TEXT("move requires XY"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("target_location")));
+	Location->SetNumberField(TEXT("y"), 20); Location->SetNumberField(TEXT("z"), 30);
+	Move->SetBoolField(TEXT("allow_strafe"), true);
+	TestTrue(TEXT("strafe needs four bindings"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("backward")));
+	Bindings->SetStringField(TEXT("backward"), TEXT("S")); Bindings->SetStringField(TEXT("left"), TEXT("A"));
+	Bindings->SetStringField(TEXT("right"), TEXT("a"));
+	TestTrue(TEXT("aliased movement key rejected"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("distinct digital binding")));
+	Bindings->SetStringField(TEXT("right"), TEXT("D"));
+	Params->SetArrayField(TEXT("steps"), {MakeShared<FJsonValueObject>(FirstDown), MakeShared<FJsonValueObject>(Move)});
+	TestTrue(TEXT("navigation cannot borrow an already-held key"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("unheld")));
+	Params->SetArrayField(TEXT("steps"), {MakeShared<FJsonValueObject>(Move)});
+	Move->SetNumberField(TEXT("allow_strafe"), 1);
+	TestTrue(TEXT("number is not a strafe bool"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("must be a bool")));
+	Move->SetBoolField(TEXT("allow_strafe"), true);
+	Move->SetNumberField(TEXT("final_yaw"), 180);
+	TestTrue(TEXT("valid move reaches session validation without input"), FMonolithPIEActions::Run(Params).ErrorMessage.Contains(TEXT("unknown session")));
 	FMonolithPIEReflectionProvider Reflection; FString Error;
 	auto Options = MakeShared<FJsonObject>();
 	TestFalse(TEXT("reflection rejects unconfigured probes"), Reflection.ValidateOptions(Options, Error));

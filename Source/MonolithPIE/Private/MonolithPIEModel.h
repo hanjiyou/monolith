@@ -2,6 +2,7 @@
 
 // Deliberately engine-independent: exercise scheduling and evidence cursors without touching PIE.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <deque>
@@ -12,7 +13,59 @@
 
 namespace MonolithPIEModel
 {
-enum class EOp { KeyDown, KeyUp, Axis, MouseDelta, Wait, WaitUntil };
+enum class EOp { KeyDown, KeyUp, Axis, MouseDelta, Wait, WaitUntil, FaceYaw, MoveTo };
+
+inline bool IsNavigation(EOp Op) { return Op == EOp::FaceYaw || Op == EOp::MoveTo; }
+
+struct FNavigationStep
+{
+	std::array<std::string, 4> MoveKeys; // Forward, backward, left, right.
+	double X = 0, Y = 0, Yaw = 0;
+	std::optional<double> Z, FinalYaw, YawGain;
+	double ToleranceCm = 15, YawTolerance = 2, MaxMouseDelta = 32;
+	bool Strafe = false;
+};
+
+inline bool NavigationExpired(double WorldTime, double Started, double Timeout)
+{
+	return WorldTime - Started >= Timeout;
+}
+
+inline std::array<bool, 4> DirectionKeys(double HeadingError, bool Strafe)
+{
+	if (!Strafe) return {std::abs(HeadingError) <= 15, false, false, false};
+	const double Radians = HeadingError * (3.14159265358979323846 / 180);
+	const double Forward = std::cos(Radians), Right = std::sin(Radians);
+	return {Forward > 0.5, Forward < -0.5, Right < -0.5, Right > 0.5};
+}
+
+struct FNavigationFeedback
+{
+	double PreviousMouse = 0, Probe = 1;
+	std::optional<double> LearnedGain, ArrivalDistance;
+	int SettledTicks = 0;
+
+	double Mouse(double Error, double ObservedYawDelta, double Tolerance, const FNavigationStep& Step)
+	{
+		if (!Step.YawGain && !LearnedGain && PreviousMouse != 0)
+		{
+			const double Gain = ObservedYawDelta / PreviousMouse;
+			if (std::isfinite(Gain) && std::abs(Gain) >= 1e-6) LearnedGain = Gain;
+			else Probe = std::min(2 * Probe, Step.MaxMouseDelta);
+		}
+		const auto Gain = Step.YawGain ? Step.YawGain : LearnedGain;
+		PreviousMouse = std::abs(Error) <= Tolerance ? 0 :
+			Gain ? std::clamp(0.75 * (Error / *Gain), -Step.MaxMouseDelta, Step.MaxMouseDelta) :
+				std::copysign(std::min(Probe, Step.MaxMouseDelta), Error);
+		return PreviousMouse;
+	}
+
+	bool Settled(bool InTolerance)
+	{
+		SettledTicks = InTolerance ? SettledTicks + 1 : 0;
+		return SettledTicks >= 2;
+	}
+};
 
 struct FStep
 {
@@ -25,6 +78,7 @@ struct FStep
 	int ValueType = 0; // 0 bool, 1 number, 2 string; exists has no expected value.
 	double ExpectedNumber = 0;
 	bool ExpectedBool = false;
+	FNavigationStep Navigation;
 };
 
 /** At most one authored step per advancing target-world tick. A wait consumes real world advancement. */
@@ -44,6 +98,7 @@ public:
 		HasTime = true;
 		LastTime = WorldTime;
 		const FStep& Step = Steps[Index];
+		if (IsNavigation(Step.Op) && !ConditionMet) return {};
 		if (Step.Op == EOp::WaitUntil)
 		{
 			if (ConditionMet) { FStep Satisfied = Step; ++Index; Waiting = false; return Satisfied; }

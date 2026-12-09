@@ -33,6 +33,18 @@ movement attempt, with no assumption about what W means or whether the Pawn move
 Read [the v1 session contract](references/session-contract.md) when authoring steps,
 adding observation targets/providers, or interpreting timing and writer status.
 
+## Offline evidence and authorized screenshots
+
+- `scripts/pie_analyze.py` reads saved sessions and frames without contacting PIE.
+  Use `audit` for writer and input cleanup evidence, `metric` or `assert` for
+  declarative measurements, and `window` for transition CSVs and recovery times.
+- `scripts/pie_capture.py` captures named views from a verified local Client.
+  It requires the authorized endpoint, expected project and a fresh PNG path
+  per view. It restores the original Client rotation after the capture batch.
+  Use only when you own the Client camera and can keep its viewport active.
+- For navigation plans, check the loaded capabilities for `native_face_yaw` and
+  `native_move_to`. Supply the project's actual mouse and movement bindings.
+
 ## Operate the session
 
 - Confirm authorization/ownership of the intended PIE and its project/map. Creating

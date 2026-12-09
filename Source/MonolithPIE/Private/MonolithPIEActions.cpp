@@ -11,6 +11,8 @@
 #include "Containers/Ticker.h"
 #include "Editor.h"
 #include "Engine/Engine.h"
+#include "Engine/GameInstance.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "Features/IModularFeatures.h"
@@ -25,12 +27,16 @@
 #include "HAL/PlatformProcess.h"
 #include "InputKeyEventArgs.h"
 #include "InputCoreTypes.h"
+#include "LevelEditor.h"
 #include "Misc/Guid.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "Runtime/Launch/Resources/Version.h"
 #include "Serialization/JsonSerializer.h"
+#include "Slate/SceneViewport.h"
+#include "SLevelViewport.h"
+#include <limits>
 
 namespace
 {
@@ -38,6 +44,7 @@ using namespace MonolithPIEModel;
 constexpr int32 MaxTargets = 256, MaxSessions = 16, MaxActiveSessions = 4, MaxObservers = 8;
 constexpr int32 MaxRowCharacters = 65536;
 constexpr TCHAR ScenarioSchema[] = TEXT("monolith.pie.scenario.v1");
+constexpr TCHAR ImplementationVersion[] = TEXT("0.3.0");
 
 FMonolithActionResult Invalid(const FString& Error) { return FMonolithActionResult::Error(Error, -32602); }
 TSharedPtr<FJsonObject> Object() { return MakeShared<FJsonObject>(); }
@@ -120,6 +127,11 @@ struct FSession
 	FSchedule Schedule;
 	TSet<FKey> HeldKeys;
 	TMap<FKey, double> Axes;
+	TSet<FKey> NavigationKeys;
+	FNavigationFeedback Navigation;
+	std::optional<double> NavigationStart;
+	double NavigationPreviousYaw = 0;
+	bool NavigationMousePending = false;
 	TRing<TSharedPtr<FJsonObject>> Ring{256};
 	TUniquePtr<FMonolithPIEWriter> Writer;
 	TArray<TSharedPtr<FJsonValue>> Cleanup;
@@ -127,6 +139,85 @@ struct FSession
 };
 
 TMap<FName, TFunction<bool()>> ExternalActivity;
+
+bool ParseNavigation(const TSharedPtr<FJsonObject>& Json, const FString& Op, const TMap<FString, FString>& Bindings,
+	const TSet<FKey>& Down, TSet<FString>& Allowed, FStep& Step, FString& Error)
+{
+	constexpr double Limit = std::numeric_limits<double>::max();
+	const bool Move = Op == TEXT("move_to");
+	Step.Op = Move ? EOp::MoveTo : EOp::FaceYaw;
+	auto& Nav = Step.Navigation;
+	Allowed.Append({TEXT("timeout_game_seconds"), TEXT("max_mouse_delta_per_tick"), TEXT("yaw_gain")});
+	if (!Json->HasField(TEXT("timeout_game_seconds")) || !Number(Json, TEXT("timeout_game_seconds"), 0, 0, 600, Step.Seconds)
+		|| Step.Seconds <= 0 || !Number(Json, TEXT("max_mouse_delta_per_tick"), 32, 0, 10000, Nav.MaxMouseDelta)
+		|| Nav.MaxMouseDelta <= 0)
+	{
+		Error = TEXT("navigation requires timeout_game_seconds in (0,600] and max_mouse_delta_per_tick in (0,10000]");
+		return false;
+	}
+	if (Json->HasField(TEXT("yaw_gain")))
+	{
+		double Gain;
+		if (!Number(Json, TEXT("yaw_gain"), 0, -Limit, Limit, Gain) || Gain == 0)
+		{ Error = TEXT("yaw_gain must be finite and nonzero"); return false; }
+		Nav.YawGain = Gain;
+	}
+	const FString* Mouse = Bindings.Find(TEXT("mouse_x"));
+	if (!Mouse || FKey(**Mouse) != EKeys::MouseX)
+	{ Error = TEXT("navigation requires binding mouse_x to MouseX"); return false; }
+	if (!Move)
+	{
+		Allowed.Append({TEXT("target_yaw"), TEXT("tolerance_deg")});
+		if (!Json->HasField(TEXT("target_yaw")) || !Number(Json, TEXT("target_yaw"), 0, -Limit, Limit, Nav.Yaw) ||
+			!Number(Json, TEXT("tolerance_deg"), 2, 0, Limit, Nav.YawTolerance) || Nav.YawTolerance <= 0)
+		{ Error = TEXT("face_yaw requires finite target_yaw and positive tolerance_deg"); return false; }
+		return true;
+	}
+	Allowed.Append({TEXT("target_location"), TEXT("tolerance_cm"), TEXT("final_yaw"), TEXT("final_yaw_tolerance_deg"), TEXT("allow_strafe")});
+	const TSharedPtr<FJsonObject>* Location = nullptr;
+	if (!Json->TryGetObjectField(TEXT("target_location"), Location) || !Location || !(*Location).IsValid() ||
+		!(*Location)->HasField(TEXT("x")) || !(*Location)->HasField(TEXT("y")) ||
+		!Number(*Location, TEXT("x"), 0, -Limit, Limit, Nav.X) || !Number(*Location, TEXT("y"), 0, -Limit, Limit, Nav.Y) ||
+		(*Location)->Values.Num() != ((*Location)->HasField(TEXT("z")) ? 3 : 2))
+	{ Error = TEXT("move_to target_location requires finite x/y and may contain z"); return false; }
+	if ((*Location)->HasField(TEXT("z")))
+	{
+		double Z;
+		if (!Number(*Location, TEXT("z"), 0, -Limit, Limit, Z)) { Error = TEXT("target_location.z must be finite"); return false; }
+		Nav.Z = Z;
+	}
+	if (!Number(Json, TEXT("tolerance_cm"), 15, 0, Limit, Nav.ToleranceCm) || Nav.ToleranceCm <= 0 ||
+		!Number(Json, TEXT("final_yaw_tolerance_deg"), 2, 0, Limit, Nav.YawTolerance) || Nav.YawTolerance <= 0)
+	{ Error = TEXT("move_to tolerances must be positive and finite"); return false; }
+	if (Json->HasField(TEXT("final_yaw")))
+	{
+		double Yaw;
+		if (!Number(Json, TEXT("final_yaw"), 0, -Limit, Limit, Yaw)) { Error = TEXT("final_yaw must be finite"); return false; }
+		Nav.FinalYaw = Yaw;
+	}
+	if (Json->HasField(TEXT("allow_strafe")))
+	{
+		const auto Field = Json->TryGetField(TEXT("allow_strafe"));
+		if (!Field || Field->Type != EJson::Boolean) { Error = TEXT("allow_strafe must be a bool"); return false; }
+		Nav.Strafe = Field->AsBool();
+	}
+	const TCHAR* MoveBindings[] = {TEXT("forward"), TEXT("backward"), TEXT("left"), TEXT("right")};
+	TSet<FKey> Keys;
+	for (int32 Index = 0; Index < (Nav.Strafe ? 4 : 1); ++Index)
+	{
+		const FString* Name = Bindings.Find(MoveBindings[Index]);
+		const FKey Key = Name ? FKey(**Name) : FKey();
+		if (!Key.IsValid() || !Key.IsDigital() || Key.IsDeprecated() || Key.IsTouch() || Key.IsGesture() ||
+			Keys.Contains(Key) || Down.Contains(Key))
+		{
+			Error = FString::Printf(TEXT("move_to requires an unheld, distinct digital binding: %s"), MoveBindings[Index]);
+			return false;
+		}
+		Keys.Add(Key);
+		Nav.MoveKeys[Index] = TCHAR_TO_UTF8(**Name);
+	}
+	return true;
+}
 
 bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps, FString& Error)
 {
@@ -195,6 +286,10 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 				{ Error = TEXT("mouse_delta x/y must be finite and bounded"); return false; }
 			Step.Op = EOp::MouseDelta;
 		}
+		else if (Op == TEXT("face_yaw") || Op == TEXT("move_to"))
+		{
+			if (!ParseNavigation(Json, Op, Bindings, Down, Allowed, Step, Error)) return false;
+		}
 		else if (Op == TEXT("key_down") || Op == TEXT("key_up") || Op == TEXT("tap") || Op == TEXT("set_axis"))
 		{
 			Allowed.Add(TEXT("key"));
@@ -239,7 +334,7 @@ bool ParseSteps(const TSharedPtr<FJsonObject>& Params, std::vector<FStep>& Steps
 				}
 			}
 		}
-		else { Error = TEXT("unknown step op; supported: key_down, key_up, tap, set_axis, mouse_delta, wait, wait_until"); return false; }
+		else { Error = TEXT("unknown step op; supported: key_down, key_up, tap, set_axis, mouse_delta, wait, wait_until, face_yaw, move_to"); return false; }
 		for (const auto& Field : Json->Values)
 		{
 			const FString FieldName(*Field.Key); // Shared-string keys in UE 5.8, FString keys in 5.7.
@@ -462,10 +557,124 @@ public:
 			Cleanup->SetStringField(TEXT("status"), Send(S, Axis.Key, IE_Axis, 0, 0, TEXT("cleanup")) ? TEXT("zero_submitted_not_consumption_proven") : TEXT("target_unavailable_zero_not_submitted"));
 			S.Cleanup.Add(MakeShared<FJsonValueObject>(Cleanup));
 		}
+		if (S.NavigationMousePending)
+		{
+			auto Cleanup = Object(); Cleanup->SetStringField(TEXT("key"), EKeys::MouseX.ToString());
+			Cleanup->SetStringField(TEXT("status"), Send(S, EKeys::MouseX, IE_Axis, 0, 0, TEXT("cleanup")) ?
+				TEXT("zero_submitted_not_consumption_proven") : TEXT("target_unavailable_zero_not_submitted"));
+			S.Cleanup.Add(MakeShared<FJsonValueObject>(Cleanup));
+		}
 		S.HeldKeys.Empty(); S.Axes.Empty();
+		S.NavigationKeys.Empty(); S.NavigationMousePending = false;
 		Record(S, TEXT("lifecycle"), Describe(S));
 		if (!S.Writer->Enqueue(TEXT("summary.json"), Encode(Describe(S)) + TEXT("\n"), true)) ++S.WriterDropped;
 		S.Writer->RequestFinish();
+	}
+	bool SetNavigationKeys(FSession& S, const FNavigationStep& Nav, const std::array<bool, 4>& Directions, float Delta)
+	{
+		TSet<FKey> Wanted;
+		for (int32 Index = 0; Index < 4; ++Index)
+		{
+			if (Directions[Index]) Wanted.Add(FKey(UTF8_TO_TCHAR(Nav.MoveKeys[Index].c_str())));
+		}
+		const auto PreviousKeys = S.NavigationKeys;
+		for (const FKey& Key : PreviousKeys)
+		{
+			if (Wanted.Contains(Key)) continue;
+			if (!Send(S, Key, IE_Released, 0, Delta, TEXT("native_navigation")) || !S.Active()) return false;
+			S.NavigationKeys.Remove(Key); S.HeldKeys.Remove(Key);
+		}
+		for (const FKey& Key : Wanted)
+		{
+			if (S.NavigationKeys.Contains(Key)) continue;
+			if (S.HeldKeys.Contains(Key) || S.Primary.Controller->IsInputKeyDown(Key))
+			{
+				Finish(S, TEXT("failed"), TEXT("navigation_key_already_down_outside_step"));
+				return false;
+			}
+			S.NavigationKeys.Add(Key); S.HeldKeys.Add(Key); // Register before input dispatch can fail.
+			if (!Send(S, Key, IE_Pressed, 1, Delta, TEXT("native_navigation")) || !S.Active()) return false;
+		}
+		return true;
+	}
+	bool SetNavigationMouse(FSession& S, double Mouse, float Delta)
+	{
+		if (!S.NavigationMousePending && Mouse == 0) return true;
+		S.NavigationMousePending = true; // Finish must also zero a pulse if its evidence cannot be queued.
+		if (!Send(S, EKeys::MouseX, IE_Axis, Mouse, Delta, TEXT("native_navigation")) || !S.Active()) return false;
+		S.NavigationMousePending = Mouse != 0;
+		return true;
+	}
+	bool TickNavigation(FSession& S, const FStep& Step, double Now, float Delta)
+	{
+		if (!S.Primary.LocalInput())
+		{ Finish(S, TEXT("failed"), TEXT("navigation_local_input_unavailable")); return false; }
+		const FNavigationStep& Nav = Step.Navigation;
+		const double Yaw = S.Primary.Controller->GetControlRotation().Yaw;
+		const bool Move = Step.Op == EOp::MoveTo;
+		const FVector Location = S.Primary.Pawn->GetActorLocation();
+		const double DX = Nav.X - Location.X, DY = Nav.Y - Location.Y;
+		const double Distance = Move ? std::hypot(DX, DY) : 0;
+		if (!FMath::IsFinite(Yaw) || !FMath::IsFinite(Distance))
+		{ Finish(S, TEXT("failed"), TEXT("navigation_non_finite_geometry")); return false; }
+		if (!S.NavigationStart)
+		{
+			S.NavigationStart = Now;
+			S.NavigationPreviousYaw = Yaw;
+		}
+		if (NavigationExpired(Now, *S.NavigationStart, Step.Seconds))
+		{
+			Finish(S, TEXT("failed"), Move ? TEXT("move_to_game_timeout") : TEXT("face_yaw_game_timeout"));
+			return false;
+		}
+		const double YawDelta = FMath::FindDeltaAngleDegrees(S.NavigationPreviousYaw, Yaw);
+		S.NavigationPreviousYaw = Yaw;
+		if (Move && !S.Navigation.ArrivalDistance && Distance <= Nav.ToleranceCm)
+		{
+			S.Navigation.ArrivalDistance = Distance;
+		}
+		std::array<bool, 4> Directions{};
+		double Mouse = 0;
+		bool Done = false;
+		if (Move && !S.Navigation.ArrivalDistance)
+		{
+			const double Heading = FMath::RadiansToDegrees(FMath::Atan2(DY, DX));
+			const double Error = FMath::FindDeltaAngleDegrees(Yaw, Heading);
+			Directions = DirectionKeys(Error, Nav.Strafe);
+			if (!Nav.Strafe) Mouse = S.Navigation.Mouse(Error, YawDelta, 2, Nav);
+		}
+		else if (!Move || Nav.FinalYaw)
+		{
+			const double GoalYaw = FMath::Fmod(Move ? *Nav.FinalYaw : Nav.Yaw, 360.0);
+			const double Error = FMath::FindDeltaAngleDegrees(Yaw, GoalYaw);
+			Done = S.Navigation.Settled(FMath::Abs(Error) <= Nav.YawTolerance);
+			Mouse = S.Navigation.Mouse(Error, YawDelta, Nav.YawTolerance, Nav);
+		}
+		else Done = true;
+		if (!SetNavigationKeys(S, Nav, Directions, Delta) || !SetNavigationMouse(S, Mouse, Delta))
+		{
+			Finish(S, TEXT("failed"), TEXT("navigation_input_dispatch_failed"));
+			return false;
+		}
+		if (Done)
+		{
+			auto Row = Object();
+			Row->SetStringField(TEXT("op"), Move ? TEXT("move_to") : TEXT("face_yaw"));
+			Row->SetStringField(TEXT("status"), TEXT("within_tolerance"));
+			Row->SetNumberField(TEXT("controller_yaw"), Yaw);
+			Row->SetNumberField(TEXT("elapsed_game_seconds"), Now - *S.NavigationStart);
+			if (Move)
+			{
+				Row->SetNumberField(TEXT("arrival_distance_xy_cm"), *S.Navigation.ArrivalDistance);
+				Row->SetNumberField(TEXT("final_distance_xy_cm"), Distance);
+				Row->SetObjectField(TEXT("pawn_location"), Vector(Location));
+				if (Nav.Z) Row->SetNumberField(TEXT("target_z_report_only"), *Nav.Z);
+			}
+			Record(S, TEXT("navigation"), Row);
+			S.NavigationStart.reset();
+			S.Navigation = {};
+		}
+		return Done;
 	}
 	TSharedPtr<FJsonObject> Snapshot(const FTarget& T, const FSession& S)
 	{
@@ -545,7 +754,9 @@ public:
 			S.LastWorldTime = Now; ++S.WorldSteps;
 			if (!S.Control || S.State != TEXT("running")) continue;
 			const FStep* Current = S.Schedule.Current();
-			const bool Met = Current && Current->Op == EOp::WaitUntil && Condition(S.LastFrame, *Current);
+			const bool Met = Current && (IsNavigation(Current->Op) ? TickNavigation(S, *Current, Now, Delta) :
+				Current->Op == EOp::WaitUntil && Condition(S.LastFrame, *Current));
+			if (!S.Active()) continue;
 			const auto Step = S.Schedule.Advance(Now, Met);
 			if (S.Schedule.FailedCondition()) { Finish(S, TEXT("failed"), TEXT("wait_until_game_timeout")); continue; }
 			if (Step)
@@ -690,10 +901,11 @@ FMonolithActionResult FMonolithPIEActions::Capabilities(const TSharedPtr<FJsonOb
 	Out->SetStringField(TEXT("scenario_schema"), ScenarioSchema);
 	Out->SetNumberField(TEXT("process_id"), FPlatformProcess::GetCurrentProcessId());
 	Out->SetStringField(TEXT("engine_version"), FEngineVersion::Current().ToString());
-	Out->SetStringField(TEXT("implementation_version"), TEXT("0.2.0"));
+	Out->SetStringField(TEXT("implementation_version"), ImplementationVersion);
 	Out->SetStringField(TEXT("project_file"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
 	Out->SetStringField(TEXT("module_file"), FModuleManager::Get().GetModuleFilename(TEXT("MonolithPIE")));
-	Out->SetArrayField(TEXT("available"), Strings({TEXT("attached_PIE_sessions"), TEXT("controller_key"), TEXT("semantic_key_bindings"), TEXT("observation_condition_waits"), TEXT("provider_options"), TEXT("mouse_delta"), TEXT("axis_1d"), TEXT("actor_movement"), TEXT("animation_identity_only"), TEXT("explicit_same_process_observation_targets"), TEXT("modular_observation_providers"), TEXT("bounded_cursor_ring"), TEXT("async_JSONL_writer"), TEXT("record_size_limit_marker"), TEXT("provider_stale_boundary_events")}));
+	Out->SetArrayField(TEXT("available"), Strings({TEXT("attached_PIE_sessions"), TEXT("controller_key"), TEXT("semantic_key_bindings"), TEXT("observation_condition_waits"), TEXT("provider_options"), TEXT("mouse_delta"), TEXT("axis_1d"), TEXT("actor_movement"), TEXT("animation_identity_only"), TEXT("explicit_same_process_observation_targets"), TEXT("modular_observation_providers"), TEXT("bounded_cursor_ring"), TEXT("async_JSONL_writer"), TEXT("record_size_limit_marker"), TEXT("provider_stale_boundary_events"), TEXT("native_face_yaw"), TEXT("native_move_to"), TEXT("client_capture_viewport_guard")}));
+	Out->SetBoolField(TEXT("input_lease_active"), GPIEManager->AnyActive(true));
 	Out->SetArrayField(TEXT("not_available"), Strings({TEXT("managed_action_injection"), TEXT("automatic_authority_pairing"), TEXT("SavedMove_receipts"), TEXT("full_animation_graph"), TEXT("input_processing_receipts"), TEXT("PIE_start_stop_ownership"), TEXT("separate_process_observation")}));
 	TArray<TSharedPtr<FJsonValue>> Names;
 	for (auto* Provider : IModularFeatures::Get().GetModularFeatureImplementations<IMonolithPIEObservationProvider>(IMonolithPIEObservationProvider::FeatureName()))
@@ -712,6 +924,11 @@ FMonolithActionResult FMonolithPIEActions::ListTargets(const TSharedPtr<FJsonObj
 	for (auto It = GPIEManager->Targets.CreateIterator(); It; ++It) if (!It.Value().Valid()) It.RemoveCurrent();
 	TArray<TSharedPtr<FJsonValue>> Rows;
 	bool Truncated = false;
+	// AutomationLibrary.take_high_res_screenshot uses this Level Editor viewport.
+	// Report the exact match so an external camera tool can refuse another world's render surface.
+	auto* LevelEditor = FModuleManager::GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"));
+	const auto LevelViewport = LevelEditor ? LevelEditor->GetFirstActiveLevelViewport() : nullptr;
+	const FViewport* ScreenshotViewport = LevelViewport ? LevelViewport->GetActiveViewport() : nullptr;
 	if (GEngine) for (const FWorldContext& Context : GEngine->GetWorldContexts())
 	{
 		UWorld* World = Context.World();
@@ -736,6 +953,11 @@ FMonolithActionResult FMonolithPIEActions::ListTargets(const TSharedPtr<FJsonObj
 			Row->SetNumberField(TEXT("process_id"), FPlatformProcess::GetCurrentProcessId()); Row->SetNumberField(TEXT("PIE_instance"), Context.PIEInstance);
 			Row->SetNumberField(TEXT("net_mode"), World->GetNetMode()); Row->SetNumberField(TEXT("local_role"), Pawn->GetLocalRole());
 			Row->SetBoolField(TEXT("locally_controlled"), Pawn->IsLocallyControlled()); Row->SetBoolField(TEXT("local_input_eligible"), Target->LocalInput());
+			const UGameViewportClient* GameViewport = World->GetGameViewport();
+			const UGameInstance* GameInstance = World->GetGameInstance();
+			Row->SetBoolField(TEXT("client_capture_viewport_matches"), World->GetNetMode() == NM_Client &&
+				ScreenshotViewport && GameViewport && ScreenshotViewport == GameViewport->Viewport &&
+				GameInstance && GameInstance->GetLocalPlayers().Num() == 1);
 			const auto* PS = PC->GetPlayerState<APlayerState>();
 			if (PS) { Row->SetNumberField(TEXT("player_id"), PS->GetPlayerId()); Row->SetStringField(TEXT("player_state_path"), PS->GetPathName()); }
 			Row->SetStringField(TEXT("pairing_status"), TEXT("not_automatically_paired"));
@@ -806,7 +1028,7 @@ FMonolithActionResult FMonolithPIEActions::Open(const TSharedPtr<FJsonObject>& P
 	GPIEManager->Sessions.Add(S->Id, S);
 	auto Manifest = GPIEManager->Describe(*S); Manifest->SetStringField(TEXT("engine_version"), FEngineVersion::Current().ToString());
 	Manifest->SetStringField(TEXT("project_file"), FPaths::ConvertRelativePathToFull(FPaths::GetProjectFilePath()));
-	Manifest->SetStringField(TEXT("implementation_version"), TEXT("0.2.0"));
+	Manifest->SetStringField(TEXT("implementation_version"), ImplementationVersion);
 	Manifest->SetStringField(TEXT("module_file"), FModuleManager::Get().GetModuleFilename(TEXT("MonolithPIE")));
 	Manifest->SetNumberField(TEXT("sample_interval_seconds"), S->SampleInterval);
 	Manifest->SetNumberField(TEXT("wall_timeout_seconds"), S->WallLimit);
@@ -901,7 +1123,9 @@ void FMonolithPIEActions::Startup()
 		.Optional(TEXT("observe_game_seconds"), TEXT("number"), TEXT("Observe-mode game duration, 0.001..120."), TEXT("5")).Build());
 	auto OwnerSchema = [] { return FParamSchemaBuilder().Required(TEXT("session_id"), TEXT("string"), TEXT("Session returned by open_session.")).Required(TEXT("control_token"), TEXT("string"), TEXT("Owner token returned at creation.")); };
 	R.RegisterAction(TEXT("pie"), TEXT("run_steps"), TEXT("Queue a fully validated controller_key scenario; return immediately. One step per advancing target-world tick; waits use game seconds, not tool waits. This does not prove input consumption or business success. Supported ops: key_down/key_up/tap/set_axis/mouse_delta/wait/wait_until."), FMonolithActionHandler::CreateStatic(&Run),
-		OwnerSchema().Required(TEXT("schema"), TEXT("string"), TEXT("monolith.pie.scenario.v1")).Required(TEXT("steps"), TEXT("array"), TEXT("1..256 typed steps; see SPEC_MonolithPIE.md.")).Optional(TEXT("bindings"), TEXT("object"), TEXT("Up to 64 semantic names mapped to FKey names; use binding instead of key in a step.")).Build());
+		OwnerSchema().Required(TEXT("schema"), TEXT("string"), TEXT("monolith.pie.scenario.v1"))
+		.Required(TEXT("steps"), TEXT("array"), TEXT("1..256 typed steps; see the monolith-pie-testing session contract for face_yaw and move_to."))
+		.Optional(TEXT("bindings"), TEXT("object"), TEXT("Up to 64 semantic FKey bindings. Navigation uses mouse_x and, for movement, forward/backward/left/right.")).Build());
 	R.RegisterAction(TEXT("pie"), TEXT("poll_session"), TEXT("Read a bounded evidence cursor page and current cleanup/writer status. Poll does not advance the game or produce samples. ring_gap reports overwritten in-memory records; JSONL may still retain them."), FMonolithActionHandler::CreateStatic(&Poll),
 		FParamSchemaBuilder().Required(TEXT("session_id"), TEXT("string"), TEXT("Session id.")).Optional(TEXT("after_sequence"), TEXT("number"), TEXT("Exclusive sequence cursor; 0 initially."), TEXT("0")).Optional(TEXT("limit"), TEXT("number"), TEXT("1..32 records."), TEXT("16")).Build());
 	R.RegisterAction(TEXT("pie"), TEXT("cancel_session"), TEXT("Idempotently stop this retained session and submit releases/zeros for its own inputs only. Never stops PIE. Poll writer_finished before close."), FMonolithActionHandler::CreateStatic(&Cancel), OwnerSchema().Build());

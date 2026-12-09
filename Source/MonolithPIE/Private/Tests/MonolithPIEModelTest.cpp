@@ -31,6 +31,34 @@ void CheckModel()
 	Require(Plan.Advance(20.3)->Op == EOp::KeyUp, "condition completion does not consume next input in the same tick");
 	Plan.Start({Until}); Plan.Advance(30.0, false); Plan.Advance(30.6, false);
 	Require(Plan.FailedCondition() && !Plan.Complete(), "condition timeout is failure, never successful completion");
+	FStep Move; Move.Op = EOp::MoveTo;
+	Plan.Start({Move, {EOp::KeyDown, "SpaceBar"}});
+	Require(!Plan.Advance(40.0) && Plan.StepIndex() == 0, "navigation keeps its schedule slot until feedback converges");
+	Require(!Plan.Advance(40.0, true), "same tick cannot complete navigation");
+	Require(Plan.Advance(40.1, true)->Op == EOp::MoveTo && Plan.StepIndex() == 1, "navigation completion does not dispatch next input");
+	Require(NavigationExpired(45.0, 40.0, 5.0) && !NavigationExpired(44.9, 40.0, 5.0), "deadline uses game time");
+	Require(DirectionKeys(16, false) == std::array<bool, 4>{}, "forward-only waits for steering");
+	Require(DirectionKeys(14, false) == std::array<bool, 4>{true, false, false, false}, "forward inside steering cone");
+	Require(DirectionKeys(145, true) == std::array<bool, 4>{false, true, false, true}, "strafe projects onto local axes");
+	Require(DirectionKeys(-90, true) == std::array<bool, 4>{false, false, true, false}, "left is negative yaw error");
+	FNavigationStep Nav;
+	Nav.MaxMouseDelta = 4;
+	FNavigationFeedback Feedback;
+	Require(Feedback.Mouse(90, 0, 2, Nav) == 1, "automatic gain probes one unit first");
+	Require(Feedback.Mouse(91, -1, 2, Nav) == -4, "inverted MouseX is detected and limited");
+	Require(Feedback.Mouse(1, 4, 2, Nav) == 0, "mouse zeros while inside tolerance");
+	Require(!Feedback.Settled(true) && !Feedback.Settled(false) && !Feedback.Settled(true) && Feedback.Settled(true),
+		"two consecutive samples are required to settle yaw");
+	Nav.YawGain = 0.5;
+	double Yaw = 170, ObservedDelta = 0;
+	for (int Tick = 0; Tick < 32; ++Tick)
+	{
+		const double Error = std::remainder(-175.0 - Yaw, 360.0);
+		const double Input = Feedback.Mouse(Error, ObservedDelta, 2, Nav);
+		ObservedDelta = Input * *Nav.YawGain;
+		Yaw = std::remainder(Yaw + ObservedDelta, 360);
+	}
+	Require(std::abs(std::remainder(-175.0 - Yaw, 360.0)) <= 2, "bounded closed loop converges across +/-180 degrees");
 	TRing<int> Ring(3);
 	for (int I = 1; I <= 5; ++I) Ring.Append(I);
 	auto Page = Ring.Read(0, 2);

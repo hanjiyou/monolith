@@ -6,6 +6,6 @@ public class MonolithPIE : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine", "Json" });
-		PrivateDependencyModuleNames.AddRange(new[] { "MonolithCore", "UnrealEd", "InputCore", "ApplicationCore" });
+		PrivateDependencyModuleNames.AddRange(new[] { "MonolithCore", "UnrealEd", "InputCore", "ApplicationCore", "LevelEditor" });
 	}
 }
