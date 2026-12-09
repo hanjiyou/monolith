@@ -12,7 +12,9 @@ public class MonolithBlueprint : ModuleRules
 			"SubobjectDataInterface", "Kismet", "KismetCompiler", "EditorScriptingUtilities",
 			"EnhancedInput", "Json", "JsonUtilities",
 			// Native Slate node measurement for content-aware graph layout.
-			"GraphEditor", "Slate", "SlateCore"
+			"GraphEditor", "Slate", "SlateCore",
+			// ControlRig / RigVM native model position write-back and exec pin recognition.
+			"RigVM", "RigVMDeveloper"
 		});
 	}
 }

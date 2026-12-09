@@ -95,6 +95,63 @@ std::vector<std::string> CheckDataflowLayout()
                 Spine.Positions[I].Y<Spine.Positions[J].Y+Nodes[J].Height && Spine.Positions[J].Y<Spine.Positions[I].Y+Nodes[I].Height),
                 "Spine reservation left an auxiliary node overlapping");
     Check(Arrange({}, {},350,80).Positions.empty(),"Empty graph failed");
+
+    // Multi-row wrapped layout: a 12-step exec spine with pure feeders must wrap into >= 2 rows
+    // with zero overlapping rectangles and identical deterministic output on repeat.
+    {
+        std::vector<Node> WNodes;
+        std::vector<Edge> WEdges;
+        for (int S=0; S<12; ++S)
+        {
+            const int ExecIdx = static_cast<int>(WNodes.size());
+            WNodes.push_back({220, 90, S * 2 + 1});
+            const int FeedIdx = static_cast<int>(WNodes.size());
+            WNodes.push_back({180, 60, S * 2});
+            WEdges.push_back({FeedIdx, ExecIdx, 1.0, 170, 30, 10, 45});
+            if (S > 0)
+            {
+                WEdges.push_back({(S - 1) * 2, ExecIdx, 5.0, 210, 30, 10, 30});
+            }
+        }
+        WrappedConfig Cfg;
+        Cfg.MaxWidth = 1400.0;
+        Cfg.Horizontal = 96.0;
+        Cfg.Vertical = 32.0;
+        Cfg.RegionSpacing = 100.0;
+        Cfg.RowSpacing = 100.0;
+        const auto W1 = ArrangeWrapped(WNodes, WEdges, {}, Cfg);
+        const auto W2 = ArrangeWrapped(WNodes, WEdges, {}, Cfg);
+        Check(W1.bWrapped && W1.RowCount >= 2, "Long spine failed to wrap into multiple rows");
+        double MaxRight = 0.0;
+        for (int I=0; I<static_cast<int>(WNodes.size()); ++I)
+        {
+            Check(W1.Positions[I].X == W2.Positions[I].X && W1.Positions[I].Y == W2.Positions[I].Y, "Wrapped layout is not deterministic");
+            MaxRight = std::max(MaxRight, W1.Positions[I].X + WNodes[I].Width);
+            for (int J=I+1; J<static_cast<int>(WNodes.size()); ++J)
+            {
+                Check(!(W1.Positions[I].X < W1.Positions[J].X + WNodes[J].Width &&
+                        W1.Positions[J].X < W1.Positions[I].X + WNodes[I].Width &&
+                        W1.Positions[I].Y < W1.Positions[J].Y + WNodes[J].Height &&
+                        W1.Positions[J].Y < W1.Positions[I].Y + WNodes[I].Height),
+                    "Wrapped layout produced overlapping node rectangles");
+            }
+        }
+        Check(MaxRight <= 1600.0, "Wrapped layout exceeded target max width");
+
+        // Explicit semantic regions with comment frames must shelf-pack without overlap.
+        std::vector<std::vector<int>> Regions = {{0,1,2,3,4,5}, {6,7,8,9,10,11}, {12,13,14,15,16,17}, {18,19,20,21,22,23}};
+        Cfg.bReserveCommentFrames = true;
+        Cfg.bSplitOversizedRegions = false;
+        const auto WR = ArrangeWrapped(WNodes, WEdges, Regions, Cfg);
+        Check(WR.bWrapped && WR.Regions.size() == 4 && WR.RowCount >= 2, "Explicit semantic regions failed to wrap across rows");
+        for (size_t RA=0; RA<WR.Regions.size(); ++RA)
+            for (size_t RB=RA+1; RB<WR.Regions.size(); ++RB)
+                Check(!(WR.Regions[RA].X < WR.Regions[RB].X + WR.Regions[RB].Width &&
+                        WR.Regions[RB].X < WR.Regions[RA].X + WR.Regions[RA].Width &&
+                        WR.Regions[RA].Y < WR.Regions[RB].Y + WR.Regions[RB].Height &&
+                        WR.Regions[RB].Y < WR.Regions[RA].Y + WR.Regions[RA].Height),
+                    "Wrapped semantic region boxes overlap");
+    }
     return Errors;
 }
 }

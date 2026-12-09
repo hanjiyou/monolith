@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <vector>
 
 namespace MonolithDataflowLayout
@@ -988,5 +990,378 @@ inline Result Arrange(std::vector<Node> Nodes, const std::vector<Edge>& Edges,
         if (Nodes[E.To].Layer-Nodes[E.From].Layer>1) ++Output.LongEdges;
     for (const Node& N : Nodes) Output.Layers.push_back(N.Layer);
     return Output;
+}
+
+struct WrappedConfig
+{
+    double MaxWidth = 0.0;
+    double Horizontal = 350.0;
+    double Vertical = 80.0;
+    double RegionSpacing = 120.0;
+    double RowSpacing = 120.0;
+    double RegionPadX = 44.0;
+    double RegionPadTop = 76.0;
+    double RegionPadBottom = 44.0;
+    bool bReserveCommentFrames = false;
+    bool bSplitOversizedRegions = true;
+};
+
+struct RegionBox
+{
+    int RegionIndex = 0;
+    double X = 0.0;
+    double Y = 0.0;
+    double Width = 0.0;
+    double Height = 0.0;
+    int Row = 0;
+    std::vector<int> NodeIndices;
+};
+
+struct WrappedResult
+{
+    std::vector<Point> Positions;
+    std::vector<int> Layers;
+    std::vector<RegionBox> Regions;
+    int RowCount = 1;
+    bool bWrapped = false;
+};
+
+inline Result ArrangeSubset(const std::vector<Node>& AllNodes, const std::vector<Edge>& AllEdges,
+    const std::vector<int>& Subset, double Horizontal, double Vertical)
+{
+    const int K = static_cast<int>(Subset.size());
+    std::vector<int> LocalIndex(AllNodes.size(), -1);
+    std::vector<Node> SubNodes;
+    SubNodes.reserve(K);
+    for (int I = 0; I < K; ++I)
+    {
+        LocalIndex[Subset[I]] = I;
+        SubNodes.push_back(AllNodes[Subset[I]]);
+    }
+    std::vector<Edge> SubEdges;
+    for (const Edge& E : AllEdges)
+    {
+        if (E.From >= 0 && E.To >= 0 &&
+            E.From < static_cast<int>(LocalIndex.size()) && E.To < static_cast<int>(LocalIndex.size()) &&
+            LocalIndex[E.From] >= 0 && LocalIndex[E.To] >= 0)
+        {
+            Edge SE = E;
+            SE.From = LocalIndex[E.From];
+            SE.To = LocalIndex[E.To];
+            SubEdges.push_back(SE);
+        }
+    }
+    // Re-normalize local layers starting from 0 via topological order so each region compacts cleanly.
+    std::vector<std::vector<int>> SubIn(K);
+    for (const Edge& SE : SubEdges) SubIn[SE.To].push_back(SE.From);
+    std::vector<int> LocalLayer(K, -1);
+    int Assigned = 0;
+    while (Assigned < K)
+    {
+        std::vector<int> Ready;
+        for (int I = 0; I < K; ++I)
+        {
+            if (LocalLayer[I] >= 0) continue;
+            bool AllReady = true;
+            for (int P : SubIn[I]) if (LocalLayer[P] < 0) { AllReady = false; break; }
+            if (AllReady) Ready.push_back(I);
+        }
+        if (Ready.empty())
+        {
+            int Best = -1;
+            for (int I = 0; I < K; ++I)
+                if (LocalLayer[I] < 0 && (Best < 0 || SubNodes[I].Layer < SubNodes[Best].Layer)) Best = I;
+            Ready.push_back(Best);
+        }
+        for (int I : Ready)
+        {
+            int L = 0;
+            for (int P : SubIn[I]) if (LocalLayer[P] >= 0) L = std::max(L, LocalLayer[P] + 1);
+            LocalLayer[I] = L;
+            ++Assigned;
+        }
+    }
+    for (int I = 0; I < K; ++I) SubNodes[I].Layer = LocalLayer[I];
+    return Arrange(SubNodes, SubEdges, Horizontal, Vertical);
+}
+
+inline std::vector<std::vector<int>> SplitRegionIntoWidthChunks(
+    const std::vector<Node>& AllNodes, const std::vector<Edge>& AllEdges,
+    const std::vector<int>& Subset, const WrappedConfig& Config)
+{
+    const int K = static_cast<int>(Subset.size());
+    if (K <= 1 || Config.MaxWidth <= 0.0) return {Subset};
+
+    std::vector<int> LocalIndex(AllNodes.size(), -1);
+    for (int I = 0; I < K; ++I) LocalIndex[Subset[I]] = I;
+
+    std::vector<std::vector<int>> InAll(K), OutAll(K), ExecOut(K), ExecIn(K);
+    for (const Edge& E : AllEdges)
+    {
+        if (E.From < 0 || E.To < 0 ||
+            E.From >= static_cast<int>(LocalIndex.size()) || E.To >= static_cast<int>(LocalIndex.size()))
+            continue;
+        const int U = LocalIndex[E.From], V = LocalIndex[E.To];
+        if (U < 0 || V < 0 || U == V) continue;
+        OutAll[U].push_back(V);
+        InAll[V].push_back(U);
+        if (E.Weight >= 5.0)
+        {
+            ExecOut[U].push_back(V);
+            ExecIn[V].push_back(U);
+        }
+    }
+
+    // Identify spine nodes (execution-chain nodes if present, else all nodes ordered by layer).
+    std::vector<bool> IsSpine(K, false);
+    int SpineCount = 0;
+    for (int I = 0; I < K; ++I)
+    {
+        if (!ExecIn[I].empty() || !ExecOut[I].empty()) { IsSpine[I] = true; ++SpineCount; }
+    }
+
+    // Build topological ordering of spine steps (or layer-ordered nodes for pure data graphs).
+    std::vector<int> OrderedSpine;
+    if (SpineCount >= 2)
+    {
+        std::vector<int> InDeg(K, 0);
+        for (int I = 0; I < K; ++I) if (IsSpine[I]) InDeg[I] = static_cast<int>(ExecIn[I].size());
+        std::vector<bool> Visited(K, false);
+        while (static_cast<int>(OrderedSpine.size()) < SpineCount)
+        {
+            int Pick = -1;
+            for (int I = 0; I < K; ++I)
+            {
+                if (!IsSpine[I] || Visited[I] || InDeg[I] > 0) continue;
+                if (Pick < 0 || AllNodes[Subset[I]].Layer < AllNodes[Subset[Pick]].Layer) Pick = I;
+            }
+            if (Pick < 0)
+            {
+                for (int I = 0; I < K; ++I)
+                    if (IsSpine[I] && !Visited[I] && (Pick < 0 || AllNodes[Subset[I]].Layer < AllNodes[Subset[Pick]].Layer)) Pick = I;
+            }
+            Visited[Pick] = true;
+            OrderedSpine.push_back(Pick);
+            for (int V : ExecOut[Pick]) if (IsSpine[V] && !Visited[V]) --InDeg[V];
+        }
+    }
+    else
+    {
+        OrderedSpine.resize(K);
+        std::iota(OrderedSpine.begin(), OrderedSpine.end(), 0);
+        std::stable_sort(OrderedSpine.begin(), OrderedSpine.end(), [&](int A, int B)
+        {
+            return AllNodes[Subset[A]].Layer < AllNodes[Subset[B]].Layer;
+        });
+    }
+
+    // Group each spine step with its unplaced pure upstream feeders so feeders stay beside their consumer.
+    std::vector<bool> Claimed(K, false);
+    std::vector<std::vector<int>> AtomicSteps;
+    for (int S : OrderedSpine)
+    {
+        if (Claimed[S]) continue;
+        std::vector<int> Step;
+        std::vector<int> Stack = {S};
+        Claimed[S] = true;
+        while (!Stack.empty())
+        {
+            const int Cur = Stack.back();
+            Stack.pop_back();
+            Step.push_back(Cur);
+            for (int P : InAll[Cur])
+            {
+                if (!Claimed[P] && !IsSpine[P])
+                {
+                    Claimed[P] = true;
+                    Stack.push_back(P);
+                }
+            }
+        }
+        AtomicSteps.push_back(std::move(Step));
+    }
+    // Attach any remaining unclaimed pure nodes (e.g. disconnected or trailing sinks) to their feeder's step or a final step.
+    std::vector<int> Leftovers;
+    for (int I = 0; I < K; ++I) if (!Claimed[I]) Leftovers.push_back(I);
+    if (!Leftovers.empty()) AtomicSteps.push_back(std::move(Leftovers));
+
+    const double Pad = Config.bReserveCommentFrames ? Config.RegionPadX * 2.0 : 0.0;
+    const double InnerBudget = std::max(300.0, Config.MaxWidth - Pad);
+
+    auto EstimateChunkWidth = [&](const std::vector<int>& LocalMembers) -> double
+    {
+        if (LocalMembers.empty()) return 0.0;
+        std::vector<int> GlobalMembers;
+        GlobalMembers.reserve(LocalMembers.size());
+        for (int M : LocalMembers) GlobalMembers.push_back(Subset[M]);
+        // Fast layer-column width estimate first; exact Arrange check if borderline.
+        std::unordered_map<int, double> ColWidth;
+        int MinL = std::numeric_limits<int>::max(), MaxL = std::numeric_limits<int>::min();
+        for (int G : GlobalMembers)
+        {
+            const int L = AllNodes[G].Layer;
+            MinL = std::min(MinL, L);
+            MaxL = std::max(MaxL, L);
+            double& W = ColWidth[L];
+            W = std::max(W, AllNodes[G].Width);
+        }
+        double Total = 0.0;
+        int Cols = 0;
+        for (const auto& KV : ColWidth) { Total += KV.second; ++Cols; }
+        if (Cols > 1) Total += (Cols - 1) * std::max(80.0, Config.Horizontal);
+        return Total;
+    };
+
+    std::vector<std::vector<int>> Chunks;
+    std::vector<int> Current;
+    for (const auto& Step : AtomicSteps)
+    {
+        std::vector<int> Trial = Current;
+        Trial.insert(Trial.end(), Step.begin(), Step.end());
+        if (!Current.empty() && EstimateChunkWidth(Trial) > InnerBudget)
+        {
+            std::vector<int> GlobalChunk;
+            GlobalChunk.reserve(Current.size());
+            for (int M : Current) GlobalChunk.push_back(Subset[M]);
+            Chunks.push_back(std::move(GlobalChunk));
+            Current.clear();
+        }
+        Current.insert(Current.end(), Step.begin(), Step.end());
+    }
+    if (!Current.empty())
+    {
+        std::vector<int> GlobalChunk;
+        GlobalChunk.reserve(Current.size());
+        for (int M : Current) GlobalChunk.push_back(Subset[M]);
+        Chunks.push_back(std::move(GlobalChunk));
+    }
+    return Chunks;
+}
+
+inline WrappedResult ArrangeWrapped(const std::vector<Node>& Nodes, const std::vector<Edge>& Edges,
+    const std::vector<std::vector<int>>& ExplicitRegions, const WrappedConfig& Config)
+{
+    WrappedResult Out;
+    const int Count = static_cast<int>(Nodes.size());
+    if (Count == 0) return Out;
+
+    // Build initial region list.
+    std::vector<std::vector<int>> RawRegions;
+    if (!ExplicitRegions.empty())
+    {
+        RawRegions = ExplicitRegions;
+    }
+    else
+    {
+        std::vector<int> All(Count);
+        std::iota(All.begin(), All.end(), 0);
+        RawRegions.push_back(std::move(All));
+    }
+
+    // Optionally split any oversized region into width-bounded chunks.
+    std::vector<std::vector<int>> FinalRegions;
+    for (const auto& Region : RawRegions)
+    {
+        if (Region.empty()) continue;
+        if (Config.bSplitOversizedRegions && Config.MaxWidth > 0.0 && Region.size() > 1)
+        {
+            // Check arranged width of this region first when small enough, else split directly.
+            const Result Trial = ArrangeSubset(Nodes, Edges, Region, Config.Horizontal, Config.Vertical);
+            double MinX = 1e30, MaxX = -1e30;
+            for (int I = 0; I < static_cast<int>(Region.size()); ++I)
+            {
+                MinX = std::min(MinX, Trial.Positions[I].X);
+                MaxX = std::max(MaxX, Trial.Positions[I].X + Nodes[Region[I]].Width);
+            }
+            const double Pad = Config.bReserveCommentFrames ? Config.RegionPadX * 2.0 : 0.0;
+            if ((MaxX - MinX) + Pad > Config.MaxWidth)
+            {
+                auto Split = SplitRegionIntoWidthChunks(Nodes, Edges, Region, Config);
+                for (auto& Chunk : Split) if (!Chunk.empty()) FinalRegions.push_back(std::move(Chunk));
+                continue;
+            }
+        }
+        FinalRegions.push_back(Region);
+    }
+
+    // If only 1 region survived and it fits, arrange directly without multi-row overhead.
+    Out.Positions.assign(Count, Point{0.0, 0.0});
+    Out.Layers.assign(Count, 0);
+
+    const double PadX = Config.bReserveCommentFrames ? Config.RegionPadX : 0.0;
+    const double PadTop = Config.bReserveCommentFrames ? Config.RegionPadTop : 0.0;
+    const double PadBottom = Config.bReserveCommentFrames ? Config.RegionPadBottom : 0.0;
+
+    struct ArrangedBox
+    {
+        Result Layout;
+        double MinX = 0.0, MinY = 0.0;
+        double InnerW = 0.0, InnerH = 0.0;
+        double OuterW = 0.0, OuterH = 0.0;
+    };
+    std::vector<ArrangedBox> Boxes(FinalRegions.size());
+    for (size_t R = 0; R < FinalRegions.size(); ++R)
+    {
+        const auto& Members = FinalRegions[R];
+        ArrangedBox& B = Boxes[R];
+        B.Layout = ArrangeSubset(Nodes, Edges, Members, Config.Horizontal, Config.Vertical);
+        B.MinX = 1e30; B.MinY = 1e30;
+        double MaxX = -1e30, MaxY = -1e30;
+        for (size_t I = 0; I < Members.size(); ++I)
+        {
+            const Point& P = B.Layout.Positions[I];
+            B.MinX = std::min(B.MinX, P.X);
+            B.MinY = std::min(B.MinY, P.Y);
+            MaxX = std::max(MaxX, P.X + Nodes[Members[I]].Width);
+            MaxY = std::max(MaxY, P.Y + Nodes[Members[I]].Height);
+        }
+        B.InnerW = std::max(0.0, MaxX - B.MinX);
+        B.InnerH = std::max(0.0, MaxY - B.MinY);
+        B.OuterW = B.InnerW + PadX * 2.0;
+        B.OuterH = B.InnerH + PadTop + PadBottom;
+    }
+
+    // Shelf-pack regions left-to-right, wrapping onto a new row whenever MaxWidth is exceeded.
+    const double Budget = (Config.MaxWidth > 0.0) ? Config.MaxWidth : 1e30;
+    double CurX = 0.0;
+    double CurY = 0.0;
+    double RowH = 0.0;
+    int RowIdx = 0;
+    for (size_t R = 0; R < FinalRegions.size(); ++R)
+    {
+        const ArrangedBox& B = Boxes[R];
+        if (CurX > 0.0 && CurX + B.OuterW > Budget)
+        {
+            CurX = 0.0;
+            CurY += RowH + Config.RowSpacing;
+            RowH = 0.0;
+            ++RowIdx;
+        }
+        RegionBox RB;
+        RB.RegionIndex = static_cast<int>(R);
+        RB.X = std::round(CurX);
+        RB.Y = std::round(CurY);
+        RB.Width = std::ceil(B.OuterW);
+        RB.Height = std::ceil(B.OuterH);
+        RB.Row = RowIdx;
+        RB.NodeIndices = FinalRegions[R];
+
+        for (size_t I = 0; I < FinalRegions[R].size(); ++I)
+        {
+            const int GlobalIdx = FinalRegions[R][I];
+            Out.Positions[GlobalIdx] = {
+                std::round(RB.X + PadX + (B.Layout.Positions[I].X - B.MinX)),
+                std::round(RB.Y + PadTop + (B.Layout.Positions[I].Y - B.MinY))
+            };
+            Out.Layers[GlobalIdx] = B.Layout.Layers[I];
+        }
+        Out.Regions.push_back(std::move(RB));
+        CurX += B.OuterW + Config.RegionSpacing;
+        RowH = std::max(RowH, B.OuterH);
+    }
+
+    Out.RowCount = RowIdx + 1;
+    Out.bWrapped = (Out.Regions.size() > 1 || Out.RowCount > 1);
+    return Out;
 }
 }
